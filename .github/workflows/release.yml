@@ -1,0 +1,76 @@
+name: Release Wise Translator (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6 requests PyAudioWPatch pyinstaller
+
+      - name: Build Windows single EXE
+        run: |
+          pyinstaller --noconfirm --windowed --onefile --name "슬기로운실시간자막번역기" main.py
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/슬기로운실시간자막번역기.exe
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile macOS ScreenCaptureKit audio tap
+        run: |
+          swiftc -O -parse-as-library mac_audio_tap.swift -o mac_audio_tap \
+            -framework ScreenCaptureKit -framework CoreMedia -framework AVFoundation -framework Foundation
+
+      - name: Package macOS zip
+        run: |
+          zip -r 슬기로운번역기_macOS.zip main.py audio_capture.py translator.py config.py updater.py requirements.txt README.md mac_audio_tap.swift mac_audio_tap 맥북_실행하기.command
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-zip
+          path: 슬기로운번역기_macOS.zip
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/windows-exe/슬기로운실시간자막번역기.exe
+            artifacts/macos-zip/슬기로운번역기_macOS.zip

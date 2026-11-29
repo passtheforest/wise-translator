@@ -1,0 +1,19 @@
+# 가상환경 및 캐시
+.venv/
+.venv_win/
+.uv_cache/
+__pycache__/
+*.py[cod]
+
+# 빌드 산출물 및 로컬 실행 바이너리
+dist/
+build/
+*.spec
+mac_audio_tap
+슬기로운번역기.app/
+
+# 민감한 설정 및 개인 회의록 (절대 업로드 금지)
+config.json
+meeting_logs/
+.DS_Store
+*.log
