@@ -47,9 +47,9 @@ class VADChunker:
         self,
         on_chunk: Callable[[bytes], None],
         speech_threshold: float = 95.0,
-        silence_frames_to_flush: int = 4,   # 0.4초 침묵 시 문장 종료
-        min_speech_frames: int = 5,         # 최소 0.5초 이상 음성
-        max_chunk_frames: int = 24,         # 최대 2.4초마다 전송 (빠른 실시간 자막 응답)
+        silence_frames_to_flush: int = 3,   # 0.3초 침묵 시 즉시 문장 종료
+        min_speech_frames: int = 4,         # 최소 0.4초 이상 음성
+        max_chunk_frames: int = 18,         # 최대 1.8초마다 즉시 전송 (초저지연 실시간 자막)
     ):
         self.on_chunk = on_chunk
         self.speech_threshold = speech_threshold
@@ -266,8 +266,17 @@ class SystemAudioCapturer:
 
             while not self._stop_event.is_set():
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
-                if src_channels > 1:
+                if src_channels == 2:
                     raw = audioop.tomono(raw, 2, 0.5, 0.5)
+                elif src_channels > 2:
+                    # 4/6/8채널 서라운드 장치 안전 처리: 앞 2채널(좌/우)만 추출 후 모노 합성
+                    sample_count = len(raw) // (2 * src_channels)
+                    stereo = bytearray(sample_count * 4)
+                    step = 2 * src_channels
+                    for i in range(sample_count):
+                        off = i * step
+                        stereo[i * 4 : i * 4 + 4] = raw[off : off + 4]
+                    raw = audioop.tomono(bytes(stereo), 2, 0.5, 0.5)
                 if src_rate != TARGET_SAMPLE_RATE:
                     raw, rate_state = audioop.ratecv(
                         raw, 2, 1, src_rate, TARGET_SAMPLE_RATE, rate_state

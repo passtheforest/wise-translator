@@ -1,9 +1,21 @@
 import base64
 import json
 import re
+import threading
 from typing import List, Tuple
 import requests
 from config import record_usage
+
+_thread_local = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    """스레드별 HTTP Keep-Alive 세션을 재사용해 TLS 재연결 지연(0.3~0.5초)을 제거합니다."""
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _thread_local.session = sess
+    return sess
 
 
 class CreditExhaustedError(RuntimeError):
@@ -289,11 +301,12 @@ def transcribe_and_translate_audio(
         "generationConfig": gen_config,
     }
 
-    resp = requests.post(endpoint, json=payload, timeout=25)
+    sess = _get_http_session()
+    resp = sess.post(endpoint, json=payload, timeout=15)
     # 일부 모델에서 thinkingConfig를 지원하지 않아 400이 나면 제거 후 1회 재시도
     if resp.status_code == 400 and "thinkingConfig" in gen_config:
         gen_config.pop("thinkingConfig", None)
-        resp = requests.post(endpoint, json=payload, timeout=25)
+        resp = sess.post(endpoint, json=payload, timeout=15)
     if not resp.ok:
         if _is_credit_exhausted(resp.status_code, resp.text):
             raise CreditExhaustedError(

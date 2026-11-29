@@ -415,9 +415,13 @@ class MainWindow(QMainWindow):
         self.overlay = SubtitleOverlay(self.cfg)
         self.capturer: SystemAudioCapturer | None = None
         self.is_running = False
-        self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=12)
+        # 실시간 지연 누적 방지: 큐 크기를 3으로 제한하고 3개 워커가 병렬로 처리
+        self._audio_queue: queue.Queue[Tuple[int, bytes]] = queue.Queue(maxsize=3)
         self._worker_stop = threading.Event()
-        self._worker_thread: threading.Thread | None = None
+        self._worker_threads: List[threading.Thread] = []
+        self._seq_counter = 0
+        self._last_emitted_seq = 0
+        self._context_lock = threading.Lock()
         self._recent_context: List[str] = []
         self._transcript_lines: List[str] = []
 
@@ -525,8 +529,13 @@ class MainWindow(QMainWindow):
                 break
 
         self._worker_stop.clear()
-        self._worker_thread = threading.Thread(target=self._translation_worker, daemon=True)
-        self._worker_thread.start()
+        self._seq_counter = 0
+        self._last_emitted_seq = 0
+        self._worker_threads = []
+        for _ in range(3):
+            t = threading.Thread(target=self._translation_worker, daemon=True)
+            t.start()
+            self._worker_threads.append(t)
 
         self.capturer = SystemAudioCapturer(
             on_wav_chunk=self._enqueue_audio,
@@ -561,31 +570,41 @@ class MainWindow(QMainWindow):
         self.status_label.setText("중지됨 · 필요할 때 다시 시작하세요.")
 
     def _enqueue_audio(self, wav_bytes: bytes) -> None:
-        if self._audio_queue.full():
+        self._seq_counter += 1
+        seq = self._seq_counter
+        # 큐가 차면 오래된 음성을 즉시 버려 "한참 지난 대사가 뒤늦게 나오는" 지연 누적을 원천 차단
+        while self._audio_queue.full():
             try:
                 self._audio_queue.get_nowait()
             except queue.Empty:
-                pass
+                break
         try:
-            self._audio_queue.put_nowait(wav_bytes)
+            self._audio_queue.put_nowait((seq, wav_bytes))
         except queue.Full:
             pass
 
     def _translation_worker(self) -> None:
         while not self._worker_stop.is_set():
             try:
-                wav_bytes = self._audio_queue.get(timeout=0.4)
+                seq, wav_bytes = self._audio_queue.get(timeout=0.3)
             except queue.Empty:
                 continue
 
             try:
                 self.signals.status_changed.emit("🎙️ 음성 감지됨 · 번역 중...")
-                en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, self._recent_context)
+                with self._context_lock:
+                    ctx_snapshot = list(self._recent_context)
+                en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, ctx_snapshot)
                 self.signals.usage_updated.emit()
                 if en and ko:
-                    self._recent_context.append(en)
-                    if len(self._recent_context) > 4:
-                        self._recent_context = self._recent_context[-4:]
+                    with self._context_lock:
+                        # 이미 더 최신 문장이 출력된 뒤 늦게 도착한 옛 응답은 버림
+                        if seq <= self._last_emitted_seq:
+                            continue
+                        self._last_emitted_seq = seq
+                        self._recent_context.append(en)
+                        if len(self._recent_context) > 4:
+                            self._recent_context = self._recent_context[-4:]
                     self.signals.subtitle_ready.emit(en, ko)
                 self.signals.status_changed.emit("🎧 시스템 오디오 듣는 중...")
             except CreditExhaustedError as exc:
