@@ -120,11 +120,14 @@ def download_and_replace_windows_exe(info: UpdateInfo, token: str = "") -> None:
                     f.write(chunk)
 
     # PowerShell EncodedCommand(UTF-16LE)로 한글 경로/공백 및 PyInstaller 부모 프로세스 잠금 완벽 대응
+    # 중요: PyInstaller --onefile 재실행 시 상속되는 _MEIPASS/_PYI 환경변수를 제거해야
+    # "지정된 모듈을 찾을 수 없습니다" 오류 없이 새 버전이 정상 실행됨
     pid = os.getpid()
     src_ps = str(new_exe).replace("'", "''")
     dst_ps = str(current_exe).replace("'", "''")
     tmp_ps = str(tmp_dir).replace("'", "''")
     ps_script = (
+        f"Get-ChildItem Env: | Where-Object {{ $_.Name -like '_MEI*' -or $_.Name -like '_PYI*' -or $_.Name -eq 'TCL_LIBRARY' -or $_.Name -eq 'TK_LIBRARY' }} | Remove-Item -ErrorAction SilentlyContinue; "
         f"$pidToWait = {pid}; "
         f"for ($i = 0; $i -lt 20; $i++) {{ "
         f"  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }} "
@@ -140,6 +143,11 @@ def download_and_replace_windows_exe(info: UpdateInfo, token: str = "") -> None:
         f"Remove-Item -LiteralPath '{tmp_ps}' -Recurse -Force -ErrorAction SilentlyContinue"
     )
     encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("_MEI", "_PYI")) and k not in ("TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH")
+    }
     subprocess.Popen(
         [
             "powershell.exe",
@@ -149,5 +157,6 @@ def download_and_replace_windows_exe(info: UpdateInfo, token: str = "") -> None:
             "-EncodedCommand",
             encoded,
         ],
+        env=clean_env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
