@@ -1,12 +1,22 @@
+import datetime
 import json
 import os
 import platform
 import shutil
 from pathlib import Path
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.3"
+BILLING_URL = "https://aistudio.google.com/billing"
+USD_TO_KRW = 1400.0
 # GitHub 저장소를 만든 뒤 "아이디/저장소이름" 형식으로 채워두면 자동 업데이트가 동작합니다.
-DEFAULT_GITHUB_REPO = ""
+DEFAULT_GITHUB_REPO = "passtheforest/wise-translator"
+
+GEMINI_MODELS = [
+    ("Gemini 3.5 Flash-Lite (초고속 · 최저가 · 추천)", "gemini-3.5-flash-lite"),
+    ("Gemini 3.8 Flash (빠름 · 고품질 번역)", "gemini-3.8-flash"),
+    ("Gemini 4 Hydrogen (최신 4세대 · 최고 품질)", "gemini-4-hydrogen"),
+]
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -27,6 +37,7 @@ def get_user_data_dir() -> Path:
 
 USER_DATA_DIR = get_user_data_dir()
 CONFIG_PATH = USER_DATA_DIR / "config.json"
+USAGE_PATH = USER_DATA_DIR / "usage_stats.json"
 LEGACY_CONFIG_PATH = APP_DIR / "config.json"
 LOGS_DIR = USER_DATA_DIR / "meeting_logs"
 
@@ -60,6 +71,7 @@ DEFAULT_GLOSSARY = "\n".join([
 DEFAULT_CONFIG = {
     "engine": "gemini_only",       # "gemini_only" | "gemini_deepl"
     "gemini_api_key": "",
+    "gemini_model": DEFAULT_GEMINI_MODEL,
     "deepl_api_key": "",
     "source_lang": "English",
     "font_size": 24,
@@ -100,3 +112,68 @@ def save_config(cfg: dict) -> None:
         json.dumps(merged, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def estimate_cost_usd(model: str, prompt_tokens: int, output_tokens: int) -> float:
+    """모델별 100만 토큰당 단가(USD)를 적용해 예상 비용을 계산합니다."""
+    m = (model or "").lower()
+    if "flash-lite" in m:
+        in_rate, out_rate = 0.30, 2.50
+    elif "4-neon" in m:
+        in_rate, out_rate = 3.00, 15.00
+    elif "4-carbon" in m or "4-argon" in m:
+        in_rate, out_rate = 2.00, 10.00
+    elif "4-hydrogen" in m:
+        in_rate, out_rate = 1.50, 7.50
+    elif "pro" in m:
+        in_rate, out_rate = 2.00, 12.00
+    else:
+        # gemini-3.8-flash / 3.6-flash 및 기타 기본
+        in_rate, out_rate = 0.75, 3.75
+    return (prompt_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0
+
+
+def _empty_usage(month_key: str) -> dict:
+    return {
+        "month": month_key,
+        "requests": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+    }
+
+
+def load_usage() -> dict:
+    month_key = datetime.datetime.now().strftime("%Y-%m")
+    if not USAGE_PATH.exists():
+        return _empty_usage(month_key)
+    try:
+        data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+        if data.get("month") != month_key:
+            return _empty_usage(month_key)
+        merged = _empty_usage(month_key)
+        merged.update(data)
+        return merged
+    except Exception:
+        return _empty_usage(month_key)
+
+
+def record_usage(model: str, prompt_tokens: int, output_tokens: int) -> dict:
+    usage = load_usage()
+    usage["requests"] = int(usage.get("requests", 0)) + 1
+    usage["prompt_tokens"] = int(usage.get("prompt_tokens", 0)) + int(prompt_tokens or 0)
+    usage["output_tokens"] = int(usage.get("output_tokens", 0)) + int(output_tokens or 0)
+    usage["cost_usd"] = float(usage.get("cost_usd", 0.0)) + estimate_cost_usd(
+        model, int(prompt_tokens or 0), int(output_tokens or 0)
+    )
+    USAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USAGE_PATH.write_text(json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8")
+    return usage
+
+
+def reset_usage() -> dict:
+    month_key = datetime.datetime.now().strftime("%Y-%m")
+    usage = _empty_usage(month_key)
+    USAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USAGE_PATH.write_text(json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8")
+    return usage

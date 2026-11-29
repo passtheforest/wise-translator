@@ -31,8 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 from audio_capture import SystemAudioCapturer
-from config import APP_VERSION, LOGS_DIR, load_config, save_config
-from translator import transcribe_and_translate_audio
+from config import (
+    APP_VERSION,
+    BILLING_URL,
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_MODELS,
+    LOGS_DIR,
+    USD_TO_KRW,
+    load_config,
+    load_usage,
+    reset_usage,
+    save_config,
+)
+from translator import CreditExhaustedError, fetch_available_gemini_models, transcribe_and_translate_audio
 from updater import (
     UpdateInfo,
     can_self_replace_windows_exe,
@@ -45,6 +56,8 @@ class WorkerSignals(QObject):
     subtitle_ready = Signal(str, str)   # en, ko
     status_changed = Signal(str)
     error_occurred = Signal(str)
+    credit_exhausted = Signal(str)
+    usage_updated = Signal()
     update_found = Signal(object, bool)  # UpdateInfo | None, manual_check
 
 
@@ -184,12 +197,17 @@ class SubtitleOverlay(QWidget):
 
 
 class SettingsDialog(QDialog):
+    models_loaded = Signal(list, str)  # models: List[Tuple[str, str]], error_msg
+
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("슬기로운 실시간 자막 - 설정")
-        self.resize(520, 560)
+        self.setWindowTitle("슬기로운번역기 - 설정")
+        self.resize(540, 580)
         self.cfg = dict(cfg)
+        self.models_loaded.connect(self._on_models_loaded)
         self._build_ui()
+        if self.cfg.get("gemini_api_key", "").strip():
+            self._refresh_models(silent=True)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -207,6 +225,16 @@ class SettingsDialog(QDialog):
         self.gemini_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.gemini_input.setPlaceholderText("AIzaSy... (Google AI Studio API 키)")
         form.addRow("Gemini API 키 *", self.gemini_input)
+
+        self.model_combo = QComboBox()
+        self._populate_models(GEMINI_MODELS, self.cfg.get("gemini_model", DEFAULT_GEMINI_MODEL))
+        self.refresh_models_btn = QPushButton("🔄 목록 새로고침")
+        self.refresh_models_btn.setToolTip("Google API에서 현재 사용 가능한 최신 Gemini 모델 목록을 실시간으로 불러옵니다.")
+        self.refresh_models_btn.clicked.connect(lambda: self._refresh_models(silent=False))
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.refresh_models_btn)
+        form.addRow("Gemini 모델", model_row)
 
         self.deepl_input = QLineEdit(self.cfg.get("deepl_api_key", ""))
         self.deepl_input.setEchoMode(QLineEdit.EchoMode.Password)
@@ -278,9 +306,51 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(save_btn)
         layout.addLayout(btn_row)
 
+    def _populate_models(self, models: List[Tuple[str, str]], target_model: str) -> None:
+        self.model_combo.clear()
+        for label, val in models:
+            self.model_combo.addItem(label, val)
+        m_idx = self.model_combo.findData(target_model)
+        if m_idx >= 0:
+            self.model_combo.setCurrentIndex(m_idx)
+        elif target_model and self.model_combo.count() > 0:
+            self.model_combo.setCurrentIndex(0)
+
+    def _refresh_models(self, silent: bool = False) -> None:
+        api_key = self.gemini_input.text().strip()
+        if not api_key:
+            if not silent:
+                QMessageBox.information(self, "API 키 필요", "먼저 위에 Gemini API 키를 입력한 뒤 새로고침을 눌러주세요.")
+            return
+        self._silent_model_load = silent
+        self.refresh_models_btn.setEnabled(False)
+        self.refresh_models_btn.setText("불러오는 중...")
+
+        def _worker():
+            try:
+                models = fetch_available_gemini_models(api_key)
+                self.models_loaded.emit(models, "")
+            except Exception as exc:
+                self.models_loaded.emit([], str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_models_loaded(self, models: list, error_msg: str) -> None:
+        self.refresh_models_btn.setEnabled(True)
+        self.refresh_models_btn.setText("🔄 목록 새로고침")
+        if error_msg or not models:
+            if not getattr(self, "_silent_model_load", False):
+                QMessageBox.warning(self, "모델 목록 조회 실패", error_msg or "사용 가능한 모델이 없습니다.")
+            return
+        current = self.model_combo.currentData() or self.cfg.get("gemini_model", DEFAULT_GEMINI_MODEL)
+        self._populate_models(models, current)
+        if not getattr(self, "_silent_model_load", False):
+            QMessageBox.information(self, "완료", f"최신 Gemini 모델 {len(models)}개를 불러왔습니다!")
+
     def _on_save(self) -> None:
         self.cfg["engine"] = self.engine_combo.currentData()
         self.cfg["gemini_api_key"] = self.gemini_input.text().strip()
+        self.cfg["gemini_model"] = self.model_combo.currentData()
         self.cfg["deepl_api_key"] = self.deepl_input.text().strip()
         self.cfg["source_lang"] = self.lang_combo.currentData()
         self.cfg["font_size"] = self.font_slider.value()
@@ -304,6 +374,8 @@ class MainWindow(QMainWindow):
         self.signals.subtitle_ready.connect(self._on_subtitle_ready)
         self.signals.status_changed.connect(self._on_status_changed)
         self.signals.error_occurred.connect(self._on_error)
+        self.signals.credit_exhausted.connect(self._on_credit_exhausted)
+        self.signals.usage_updated.connect(self._refresh_usage_bar)
         self.signals.update_found.connect(self._on_update_result)
 
         self.overlay = SubtitleOverlay(self.cfg)
@@ -366,6 +438,27 @@ class MainWindow(QMainWindow):
         self.update_btn.clicked.connect(lambda: self.check_updates_async(manual=True))
         tool_row.addWidget(self.update_btn)
         layout.addLayout(tool_row)
+
+        # 사용량 & 잔액 확인 바
+        usage_row = QHBoxLayout()
+        self.usage_label = QLabel()
+        self.usage_label.setStyleSheet(
+            "color: #334155; font-size: 12px; padding: 6px 10px; "
+            "background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px;"
+        )
+        usage_row.addWidget(self.usage_label, 1)
+
+        self.billing_btn = QPushButton("💳 잔액 확인/충전")
+        self.billing_btn.setToolTip("Google AI Studio 결제 페이지에서 실제 크레딧 잔액을 확인합니다.")
+        self.billing_btn.clicked.connect(lambda: webbrowser.open(BILLING_URL))
+        usage_row.addWidget(self.billing_btn)
+
+        self.reset_usage_btn = QPushButton("초기화")
+        self.reset_usage_btn.setToolTip("앱에 기록된 이번 달 예상 사용량을 0으로 초기화합니다.")
+        self.reset_usage_btn.clicked.connect(self._on_reset_usage)
+        usage_row.addWidget(self.reset_usage_btn)
+        layout.addLayout(usage_row)
+        self._refresh_usage_bar()
 
         layout.addWidget(QLabel("실시간 회의록"))
         self.log_view = QTextEdit()
@@ -471,12 +564,18 @@ class MainWindow(QMainWindow):
                 continue
 
             try:
+                self.signals.status_changed.emit("🎙️ 음성 감지됨 · 번역 중...")
                 en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, self._recent_context)
+                self.signals.usage_updated.emit()
                 if en and ko:
                     self._recent_context.append(en)
                     if len(self._recent_context) > 4:
                         self._recent_context = self._recent_context[-4:]
                     self.signals.subtitle_ready.emit(en, ko)
+                self.signals.status_changed.emit("🎧 시스템 오디오 듣는 중...")
+            except CreditExhaustedError as exc:
+                self.signals.credit_exhausted.emit(str(exc))
+                break
             except Exception as exc:
                 self.signals.status_changed.emit(f"번역 일시 오류: {exc}")
 
@@ -489,6 +588,34 @@ class MainWindow(QMainWindow):
 
     def _on_status_changed(self, msg: str) -> None:
         self.status_label.setText(msg)
+
+    def _refresh_usage_bar(self) -> None:
+        u = load_usage()
+        cost_usd = float(u.get("cost_usd", 0.0))
+        cost_krw = int(round(cost_usd * USD_TO_KRW))
+        total_tok = int(u.get("prompt_tokens", 0)) + int(u.get("output_tokens", 0))
+        reqs = int(u.get("requests", 0))
+        self.usage_label.setText(
+            f"📊 이번 달 예상 사용량: 약 ₩{cost_krw:,} (${cost_usd:.4f}) · {total_tok:,} 토큰 ({reqs}회)"
+        )
+
+    def _on_reset_usage(self) -> None:
+        reset_usage()
+        self._refresh_usage_bar()
+
+    def _on_credit_exhausted(self, msg: str) -> None:
+        self.stop_capture()
+        self.status_label.setText("💳 Gemini 크레딧이 모두 소진되었습니다. 충전 후 다시 시작해 주세요.")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("크레딧 소진 알림")
+        box.setText("💳 Gemini 선불 크레딧이 모두 소진되었어요!")
+        box.setInformativeText(f"{msg}\n\nGoogle AI Studio 결제 페이지에서 크레딧을 충전하시면 바로 이어서 쓸 수 있어요.")
+        charge_btn = box.addButton("충전하러 가기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("닫기", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == charge_btn:
+            webbrowser.open(BILLING_URL)
 
     def _on_error(self, err: str) -> None:
         self.stop_capture()
@@ -567,7 +694,10 @@ class MainWindow(QMainWindow):
 
 def main() -> None:
     app = QApplication(sys.argv)
-    app.setApplicationName("슬기로운 실시간 자막 번역기")
+    app.setOrganizationName("passtheforest")
+    app.setOrganizationDomain("passtheforest.com")
+    app.setApplicationName("슬기로운번역기")
+    app.setApplicationDisplayName("슬기로운번역기")
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

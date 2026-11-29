@@ -3,6 +3,89 @@ import json
 import re
 from typing import List, Tuple
 import requests
+from config import record_usage
+
+
+class CreditExhaustedError(RuntimeError):
+    """Gemini 선불 크레딧 소진 또는 결제/할당량 제한 시 발생."""
+
+
+def _is_credit_exhausted(status_code: int, body_text: str) -> bool:
+    lower = (body_text or "").lower()
+    if status_code in (402, 403, 429):
+        keywords = ("prepaid", "credit", "balance", "billing", "payment")
+        if any(k in lower for k in keywords):
+            return True
+    return False
+
+
+_EXCLUDED_MODEL_KEYWORDS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "tts",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "live",
+    "native-audio",
+    "image",
+)
+
+
+def fetch_available_gemini_models(api_key: str) -> List[Tuple[str, str]]:
+    """
+    Google Gemini API에서 현재 사용 가능한 generateContent 모델 목록을 실시간 조회합니다.
+    반환값: [(표시이름, 모델ID), ...]
+    """
+    api_key = (api_key or "").strip()
+    if not api_key:
+        raise ValueError("Gemini API 키를 먼저 입력해 주세요.")
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models"
+        f"?key={requests.utils.quote(api_key)}&pageSize=100"
+    )
+    resp = requests.get(url, timeout=12)
+    if not resp.ok:
+        raise RuntimeError(f"모델 목록 조회 실패 ({resp.status_code}): {resp.text[:160]}")
+
+    data = resp.json()
+    raw_models = data.get("models") or []
+    results: List[Tuple[str, str]] = []
+    seen = set()
+
+    for m in raw_models:
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        full_name = m.get("name") or ""
+        model_id = full_name.replace("models/", "").strip()
+        lower_id = model_id.lower()
+        if not model_id or "gemini" not in lower_id:
+            continue
+        if any(kw in lower_id for kw in _EXCLUDED_MODEL_KEYWORDS):
+            continue
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        display_name = (m.get("displayName") or model_id).strip()
+        label = f"{display_name} ({model_id})" if display_name.lower() != lower_id else model_id
+        results.append((label, model_id))
+
+    # 최신 세대/버전(숫자 높은 순)이 위로 오도록 정렬
+    def sort_key(item: Tuple[str, str]):
+        mid = item[1].lower()
+        nums = [int(n) for n in re.findall(r"\d+", mid)[:2]]
+        major = nums[0] if len(nums) > 0 else 0
+        minor = nums[1] if len(nums) > 1 else 0
+        is_latest = 1 if "latest" in mid else 0
+        is_preview = 0 if ("preview" in mid or "exp" in mid) else 1
+        return (-major, -minor, -is_latest, -is_preview, mid)
+
+    results.sort(key=sort_key)
+    return results
 
 
 def parse_glossary(glossary_text: str) -> List[Tuple[str, str]]:
@@ -152,26 +235,32 @@ def transcribe_and_translate_audio(
 
     if need_ko_from_gemini:
         instruction = (
-            f"Listen to the audio clip (spoken language: {source_lang}).\n"
-            "1) Transcribe the spoken words accurately in the original language into 'en'.\n"
-            "2) Translate it into natural, clear, conversational Korean suitable for live meeting subtitles into 'ko'.\n"
-            "If the audio contains only silence, background noise, breathing, or unintelligible sounds with no speech, "
+            f"Listen carefully to the audio clip (spoken language: {source_lang}). "
+            "There may be background music or video sound effects; focus on the human speech.\n"
+            "1) Transcribe ALL spoken words accurately in the original language into 'en'.\n"
+            "2) Translate it into natural, clear, conversational Korean suitable for live subtitles into 'ko'.\n"
+            "Only if there is NO human speech at all (pure silence or only music/noise), "
             "return {\"en\": \"\", \"ko\": \"\"}.\n"
             f"{glossary_block}\n{context_block}\n"
             "Respond ONLY with a JSON object: {\"en\": \"...\", \"ko\": \"...\"}."
         )
     else:
         instruction = (
-            f"Listen to the audio clip (spoken language: {source_lang}).\n"
-            "Transcribe the spoken words accurately in the original language into 'en'.\n"
-            "If there is only silence or noise with no speech, return {\"en\": \"\"}.\n"
+            f"Listen carefully to the audio clip (spoken language: {source_lang}). "
+            "Focus on human speech even if background music is present.\n"
+            "Transcribe ALL spoken words accurately in the original language into 'en'.\n"
+            "Only if there is NO human speech at all, return {\"en\": \"\"}.\n"
             f"{context_block}\n"
             "Respond ONLY with a JSON object: {\"en\": \"...\"}."
         )
 
+    model = (cfg.get("gemini_model") or "gemini-3.5-flash-lite").strip()
+    if model == "gemini-2.5-flash":
+        model = "gemini-3.5-flash-lite"
+
     endpoint = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={requests.utils.quote(gemini_key)}"
+        f"{requests.utils.quote(model)}:generateContent?key={requests.utils.quote(gemini_key)}"
     )
 
     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
@@ -197,6 +286,10 @@ def transcribe_and_translate_audio(
 
     resp = requests.post(endpoint, json=payload, timeout=25)
     if not resp.ok:
+        if _is_credit_exhausted(resp.status_code, resp.text):
+            raise CreditExhaustedError(
+                f"Gemini 선불 크레딧이 모두 소진되었거나 결제 확인이 필요합니다 ({resp.status_code})."
+            )
         if resp.status_code in (400, 403):
             raise RuntimeError(f"Gemini API 키 또는 요청 오류 ({resp.status_code}): {resp.text[:200]}")
         if resp.status_code == 429:
@@ -204,6 +297,14 @@ def transcribe_and_translate_audio(
         raise RuntimeError(f"Gemini API 오류 ({resp.status_code}): {resp.text[:200]}")
 
     data = resp.json()
+    usage_meta = data.get("usageMetadata") or {}
+    p_tok = int(usage_meta.get("promptTokenCount") or 0)
+    c_tok = int(usage_meta.get("candidatesTokenCount") or 0) + int(usage_meta.get("thoughtsTokenCount") or 0)
+    if p_tok > 0 or c_tok > 0:
+        try:
+            record_usage(model, p_tok, c_tok)
+        except Exception:
+            pass
     candidates = data.get("candidates") or []
     if not candidates:
         return "", ""
