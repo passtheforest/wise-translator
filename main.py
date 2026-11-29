@@ -120,13 +120,13 @@ class SubtitleOverlay(QWidget):
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
-            w = min(920, int(geo.width() * 0.72))
-            h = 175
+            w = min(680, int(geo.width() * 0.52))
+            h = 112
             x = geo.x() + (geo.width() - w) // 2
-            y = geo.y() + geo.height() - h - 36
+            y = geo.y() + geo.height() - h - 28
             self.setGeometry(x, y, w, h)
         else:
-            self.resize(860, 175)
+            self.resize(640, 112)
 
     def apply_style(self, cfg: dict) -> None:
         self.cfg = cfg
@@ -544,6 +544,8 @@ class MainWindow(QMainWindow):
         self.overlay.set_placeholder("오디오 연결 중... 회의 소리가 들리면 자막이 표시됩니다.")
         self.overlay.show()
         self.overlay.raise_()
+        # 자막 시작 시 메인 창은 자동으로 내려서 영상을 가리지 않도록 함
+        self.showMinimized()
 
     def stop_capture(self) -> None:
         self.is_running = False

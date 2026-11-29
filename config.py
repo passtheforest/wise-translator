@@ -5,7 +5,7 @@ import platform
 import shutil
 from pathlib import Path
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 BILLING_URL = "https://aistudio.google.com/billing"
 USD_TO_KRW = 1400.0
 # GitHub 저장소를 만든 뒤 "아이디/저장소이름" 형식으로 채워두면 자동 업데이트가 동작합니다.
@@ -74,7 +74,7 @@ DEFAULT_CONFIG = {
     "gemini_model": DEFAULT_GEMINI_MODEL,
     "deepl_api_key": "",
     "source_lang": "English",
-    "font_size": 24,
+    "font_size": 20,
     "show_english": True,
     "overlay_opacity": 82,         # 40 ~ 95 (%)
     "glossary": DEFAULT_GLOSSARY,

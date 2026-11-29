@@ -49,7 +49,7 @@ class VADChunker:
         speech_threshold: float = 95.0,
         silence_frames_to_flush: int = 4,   # 0.4초 침묵 시 문장 종료
         min_speech_frames: int = 5,         # 최소 0.5초 이상 음성
-        max_chunk_frames: int = 30,         # 최대 3.0초마다 강제 전송 (BGM 있는 쇼츠/영상 대응)
+        max_chunk_frames: int = 24,         # 최대 2.4초마다 전송 (빠른 실시간 자막 응답)
     ):
         self.on_chunk = on_chunk
         self.speech_threshold = speech_threshold

@@ -264,6 +264,14 @@ def transcribe_and_translate_audio(
     )
 
     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    gen_config = {
+        "responseMimeType": "application/json",
+        "temperature": 0.1,
+    }
+    # flash-lite는 thinking 자체가 없고, 일반 Flash(3.5~3.8)는 thinkingBudget=0으로 속도 2~5배 향상
+    if "flash" in model.lower() and "flash-lite" not in model.lower():
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+
     payload = {
         "contents": [
             {
@@ -278,13 +286,14 @@ def transcribe_and_translate_audio(
                 ]
             }
         ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.1,
-        },
+        "generationConfig": gen_config,
     }
 
     resp = requests.post(endpoint, json=payload, timeout=25)
+    # 일부 모델에서 thinkingConfig를 지원하지 않아 400이 나면 제거 후 1회 재시도
+    if resp.status_code == 400 and "thinkingConfig" in gen_config:
+        gen_config.pop("thinkingConfig", None)
+        resp = requests.post(endpoint, json=payload, timeout=25)
     if not resp.ok:
         if _is_credit_exhausted(resp.status_code, resp.text):
             raise CreditExhaustedError(

@@ -1,3 +1,4 @@
+import base64
 import os
 import platform
 import subprocess
@@ -103,39 +104,50 @@ def download_and_replace_windows_exe(info: UpdateInfo, token: str = "") -> None:
     tmp_dir = Path(tempfile.mkdtemp(prefix="wise_update_"))
     new_exe = tmp_dir / current_exe.name
 
-    # Private 저장소는 API asset URL + octet-stream 헤더로 다운로드해야 함
+    # Private 저장소는 API asset URL + octet-stream 헤더, Public은 깔끔한 browser_download_url 사용
     if token.strip() and info.asset_api_url:
         dl_url = info.asset_api_url
         headers = _auth_headers(token, accept="application/octet-stream")
     else:
         dl_url = info.asset_download_url
-        headers = _auth_headers("", accept="application/octet-stream")
+        headers = {"User-Agent": "WiseTranslator-Updater"}
 
-    with requests.get(dl_url, headers=headers, stream=True, timeout=90, allow_redirects=True) as r:
+    with requests.get(dl_url, headers=headers, stream=True, timeout=120, allow_redirects=True) as r:
         r.raise_for_status()
         with open(new_exe, "wb") as f:
             for chunk in r.iter_content(chunk_size=1024 * 64):
                 if chunk:
                     f.write(chunk)
 
+    # PowerShell EncodedCommand(UTF-16LE)로 한글 경로/공백 및 PyInstaller 부모 프로세스 잠금 완벽 대응
     pid = os.getpid()
-    bat_path = tmp_dir / "apply_update.bat"
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        f":waitloop\r\n"
-        f"tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n"
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto waitloop\r\n"
-        ")\r\n"
-        f"copy /Y \"{new_exe}\" \"{current_exe}\" >nul\r\n"
-        f"start \"\" \"{current_exe}\"\r\n"
-        f"rmdir /S /Q \"{tmp_dir}\" >nul 2>&1\r\n"
+    src_ps = str(new_exe).replace("'", "''")
+    dst_ps = str(current_exe).replace("'", "''")
+    tmp_ps = str(tmp_dir).replace("'", "''")
+    ps_script = (
+        f"$pidToWait = {pid}; "
+        f"for ($i = 0; $i -lt 20; $i++) {{ "
+        f"  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }} "
+        f"  Start-Sleep -Milliseconds 500 "
+        f"}}; "
+        f"Start-Sleep -Milliseconds 800; "
+        f"$copied = $false; "
+        f"for ($j = 0; $j -lt 15; $j++) {{ "
+        f"  try {{ Copy-Item -LiteralPath '{src_ps}' -Destination '{dst_ps}' -Force -ErrorAction Stop; $copied = $true; break }} "
+        f"  catch {{ Start-Sleep -Milliseconds 700 }} "
+        f"}}; "
+        f"if ($copied) {{ Start-Process -FilePath '{dst_ps}' }}; "
+        f"Remove-Item -LiteralPath '{tmp_ps}' -Recurse -Force -ErrorAction SilentlyContinue"
     )
-    bat_path.write_text(bat_content, encoding="utf-8")
-
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            encoded,
+        ],
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
