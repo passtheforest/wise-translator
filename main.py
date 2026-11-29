@@ -291,6 +291,27 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(form)
 
+        # 사용량 & 잔액 확인 (설정창 내부로 배치)
+        usage_row = QHBoxLayout()
+        self.usage_label = QLabel()
+        self.usage_label.setStyleSheet(
+            "color: #334155; font-size: 12px; padding: 6px 10px; "
+            "background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px;"
+        )
+        usage_row.addWidget(self.usage_label, 1)
+
+        billing_btn = QPushButton("💳 잔액 확인/충전")
+        billing_btn.setToolTip("Google AI Studio 결제 페이지에서 실제 크레딧 잔액을 확인합니다.")
+        billing_btn.clicked.connect(lambda: webbrowser.open(BILLING_URL))
+        usage_row.addWidget(billing_btn)
+
+        reset_usage_btn = QPushButton("초기화")
+        reset_usage_btn.setToolTip("앱에 기록된 이번 달 예상 사용량을 0으로 초기화합니다.")
+        reset_usage_btn.clicked.connect(self._on_reset_usage)
+        usage_row.addWidget(reset_usage_btn)
+        layout.addLayout(usage_row)
+        self._refresh_usage_label()
+
         layout.addWidget(QLabel("맞춤 용어집 (한 줄에 하나씩: 원어=번역어)"))
         self.glossary_edit = QPlainTextEdit(self.cfg.get("glossary", ""))
         layout.addWidget(self.glossary_edit, 1)
@@ -347,6 +368,20 @@ class SettingsDialog(QDialog):
         if not getattr(self, "_silent_model_load", False):
             QMessageBox.information(self, "완료", f"최신 Gemini 모델 {len(models)}개를 불러왔습니다!")
 
+    def _refresh_usage_label(self) -> None:
+        u = load_usage()
+        cost_usd = float(u.get("cost_usd", 0.0))
+        cost_krw = int(round(cost_usd * USD_TO_KRW))
+        total_tok = int(u.get("prompt_tokens", 0)) + int(u.get("output_tokens", 0))
+        reqs = int(u.get("requests", 0))
+        self.usage_label.setText(
+            f"📊 이번 달 예상: 약 ₩{cost_krw:,} (${cost_usd:.4f}) · {total_tok:,}토큰 ({reqs}회)"
+        )
+
+    def _on_reset_usage(self) -> None:
+        reset_usage()
+        self._refresh_usage_label()
+
     def _on_save(self) -> None:
         self.cfg["engine"] = self.engine_combo.currentData()
         self.cfg["gemini_api_key"] = self.gemini_input.text().strip()
@@ -375,7 +410,6 @@ class MainWindow(QMainWindow):
         self.signals.status_changed.connect(self._on_status_changed)
         self.signals.error_occurred.connect(self._on_error)
         self.signals.credit_exhausted.connect(self._on_credit_exhausted)
-        self.signals.usage_updated.connect(self._refresh_usage_bar)
         self.signals.update_found.connect(self._on_update_result)
 
         self.overlay = SubtitleOverlay(self.cfg)
@@ -438,27 +472,6 @@ class MainWindow(QMainWindow):
         self.update_btn.clicked.connect(lambda: self.check_updates_async(manual=True))
         tool_row.addWidget(self.update_btn)
         layout.addLayout(tool_row)
-
-        # 사용량 & 잔액 확인 바
-        usage_row = QHBoxLayout()
-        self.usage_label = QLabel()
-        self.usage_label.setStyleSheet(
-            "color: #334155; font-size: 12px; padding: 6px 10px; "
-            "background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px;"
-        )
-        usage_row.addWidget(self.usage_label, 1)
-
-        self.billing_btn = QPushButton("💳 잔액 확인/충전")
-        self.billing_btn.setToolTip("Google AI Studio 결제 페이지에서 실제 크레딧 잔액을 확인합니다.")
-        self.billing_btn.clicked.connect(lambda: webbrowser.open(BILLING_URL))
-        usage_row.addWidget(self.billing_btn)
-
-        self.reset_usage_btn = QPushButton("초기화")
-        self.reset_usage_btn.setToolTip("앱에 기록된 이번 달 예상 사용량을 0으로 초기화합니다.")
-        self.reset_usage_btn.clicked.connect(self._on_reset_usage)
-        usage_row.addWidget(self.reset_usage_btn)
-        layout.addLayout(usage_row)
-        self._refresh_usage_bar()
 
         layout.addWidget(QLabel("실시간 회의록"))
         self.log_view = QTextEdit()
@@ -588,20 +601,6 @@ class MainWindow(QMainWindow):
 
     def _on_status_changed(self, msg: str) -> None:
         self.status_label.setText(msg)
-
-    def _refresh_usage_bar(self) -> None:
-        u = load_usage()
-        cost_usd = float(u.get("cost_usd", 0.0))
-        cost_krw = int(round(cost_usd * USD_TO_KRW))
-        total_tok = int(u.get("prompt_tokens", 0)) + int(u.get("output_tokens", 0))
-        reqs = int(u.get("requests", 0))
-        self.usage_label.setText(
-            f"📊 이번 달 예상 사용량: 약 ₩{cost_krw:,} (${cost_usd:.4f}) · {total_tok:,} 토큰 ({reqs}회)"
-        )
-
-    def _on_reset_usage(self) -> None:
-        reset_usage()
-        self._refresh_usage_bar()
 
     def _on_credit_exhausted(self, msg: str) -> None:
         self.stop_capture()
