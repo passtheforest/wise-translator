@@ -37,7 +37,7 @@ jobs:
           path: dist/슬기로운실시간자막번역기.exe
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
