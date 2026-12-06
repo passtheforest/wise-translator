@@ -9,7 +9,7 @@ if not exist ".venv_win\Scripts\python.exe" (
 )
 
 .venv_win\Scripts\python.exe -m pip install pyinstaller
-.venv_win\Scripts\pyinstaller.exe --noconfirm --windowed --name "슬기로운소리번역기" main.py
+.venv_win\Scripts\pyinstaller.exe --noconfirm --windowed --name "슬기로운소리번역기" --icon icon.ico --add-data "icon.png;." main.py
 
 echo.
 echo 빌드 완료! dist\슬기로운소리번역기\슬기로운소리번역기.exe 파일을 사용하시면 됩니다.

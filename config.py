@@ -5,7 +5,7 @@ import platform
 import shutil
 from pathlib import Path
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 BILLING_URL = "https://aistudio.google.com/billing"
 USD_TO_KRW = 1400.0
 # GitHub 저장소를 만든 뒤 "아이디/저장소이름" 형식으로 채워두면 자동 업데이트가 동작합니다.
@@ -73,7 +73,8 @@ DEFAULT_CONFIG = {
     "gemini_api_key": "",
     "gemini_model": DEFAULT_GEMINI_MODEL,
     "deepl_api_key": "",
-    "source_lang": "English",
+    "source_lang": "auto",         # "auto" = 말하는 언어 자동 감지 (한국어는 그대로 자막)
+    "lang_v2": True,
     "font_size": 20,
     "show_english": True,
     "overlay_opacity": 82,         # 40 ~ 95 (%)
@@ -97,6 +98,10 @@ def load_config() -> dict:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         merged = dict(DEFAULT_CONFIG)
         merged.update(data)
+        # v1.3.2: 예전 기본값 '영어 고정'을 한 번 '자동 감지'로 바꿈 (한국어 영상을 억지로 영어로 듣던 문제)
+        if not data.get("lang_v2"):
+            merged["source_lang"] = "auto"
+            merged["lang_v2"] = True
         if not merged.get("github_repo") and DEFAULT_GITHUB_REPO:
             merged["github_repo"] = DEFAULT_GITHUB_REPO
         return merged

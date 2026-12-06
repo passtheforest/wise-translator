@@ -28,7 +28,7 @@ jobs:
 
       - name: Build Windows single EXE
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name "WiseTranslator-Windows" main.py
+          pyinstaller --noconfirm --windowed --onefile --name "WiseTranslator-Windows" --icon icon.ico --add-data "icon.png;." main.py
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -42,14 +42,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Compile macOS ScreenCaptureKit audio tap
-        run: |
-          swiftc -O -parse-as-library mac_audio_tap.swift -o mac_audio_tap \
-            -framework ScreenCaptureKit -framework CoreMedia -framework AVFoundation -framework Foundation
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-      - name: Package macOS zip
+      - name: Install dependencies
         run: |
-          zip -r WiseTranslator-macOS.zip main.py audio_capture.py translator.py config.py updater.py requirements.txt README.md mac_audio_tap.swift mac_audio_tap 맥북_실행하기.command
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build macOS app (.app → zip)
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh python
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4

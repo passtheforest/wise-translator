@@ -27,6 +27,10 @@ class RateLimitError(RuntimeError):
     """429·5xx: 잠깐 쉬었다가 다시 보내야 하는 경우."""
 
 
+class ApiKeyError(RuntimeError):
+    """API 키가 틀렸거나 막혔을 때 (400 API_KEY_INVALID, 401, 403)."""
+
+
 class ModelNotFoundError(RuntimeError):
     """설정된 모델 이름이 더 이상 없을 때 (404)."""
 
@@ -75,6 +79,11 @@ def _is_credit_exhausted(status_code: int, body_text: str) -> bool:
 
 _EXCLUDED_MODEL_KEYWORDS = (
     "embedding",
+    "transcribe",
+    "omni",
+    "nano",
+    "banana",
+    "customtools",
     "aqa",
     "imagen",
     "veo",
@@ -271,7 +280,8 @@ def transcribe_and_translate_audio(
         raise ValueError("Gemini API 키가 필요합니다. [설정]에서 API 키를 입력해 주세요.")
 
     engine = cfg.get("engine", "gemini_only")
-    source_lang = cfg.get("source_lang", "English")
+    source_lang = cfg.get("source_lang", "auto") or "auto"
+    auto_lang = source_lang == "auto"
     entries = parse_glossary(cfg.get("glossary", ""))
 
     glossary_block = ""
@@ -287,12 +297,27 @@ def transcribe_and_translate_audio(
 
     need_ko_from_gemini = (engine != "gemini_deepl")
 
+    if auto_lang:
+        lang_line = (
+            "First identify the spoken language yourself (it may be English, Korean, Japanese, or anything else). "
+            "Never assume it is English.\n"
+        )
+        en_rule = "Transcribe ALL spoken words exactly, in the language actually spoken, into 'en' (the field name is fixed; it may contain any language).\n"
+        ko_rule = (
+            "Into 'ko': if the speech is already Korean, write the same Korean sentence cleaned up (do NOT translate or paraphrase). "
+            "Otherwise translate it into natural, clear, conversational Korean suitable for live subtitles.\n"
+        )
+    else:
+        lang_line = f"Spoken language: {source_lang}.\n"
+        en_rule = "Transcribe ALL spoken words accurately in the original language into 'en'.\n"
+        ko_rule = "Translate it into natural, clear, conversational Korean suitable for live subtitles into 'ko'.\n"
+
     if need_ko_from_gemini:
         instruction = (
-            f"Listen carefully to the audio clip (spoken language: {source_lang}). "
+            "Listen carefully to the audio clip. " + lang_line +
             "There may be background music or video sound effects; focus on the human speech.\n"
-            "1) Transcribe ALL spoken words accurately in the original language into 'en'.\n"
-            "2) Translate it into natural, clear, conversational Korean suitable for live subtitles into 'ko'.\n"
+            "1) " + en_rule +
+            "2) " + ko_rule +
             "Only if there is NO human speech at all (pure silence or only music/noise), "
             "return {\"en\": \"\", \"ko\": \"\"}.\n"
             f"{glossary_block}\n{context_block}\n"
@@ -300,9 +325,8 @@ def transcribe_and_translate_audio(
         )
     else:
         instruction = (
-            f"Listen carefully to the audio clip (spoken language: {source_lang}). "
-            "Focus on human speech even if background music is present.\n"
-            "Transcribe ALL spoken words accurately in the original language into 'en'.\n"
+            "Listen carefully to the audio clip. " + lang_line +
+            "Focus on human speech even if background music is present.\n" + en_rule +
             "Only if there is NO human speech at all, return {\"en\": \"\"}.\n"
             f"{context_block}\n"
             "Respond ONLY with a JSON object: {\"en\": \"...\"}."
@@ -361,8 +385,11 @@ def transcribe_and_translate_audio(
             raise ModelNotFoundError(
                 f"선택한 Gemini 모델({model})을 쓸 수 없습니다. [설정]에서 '목록 새로고침' 후 다른 모델을 골라 주세요."
             )
-        if resp.status_code in (400, 401, 403):
-            raise RuntimeError(f"Gemini API 키 또는 요청 오류 ({resp.status_code}): {resp.text[:200]}")
+        body = resp.text or ""
+        if resp.status_code in (401, 403) or (resp.status_code == 400 and "API_KEY" in body.upper()):
+            raise ApiKeyError(f"Gemini API 키 오류 ({resp.status_code}): {body[:300]}")
+        if resp.status_code == 400:
+            raise RuntimeError(f"Gemini 요청 오류 (400): {body[:300]}")
         if resp.status_code in (429, 500, 502, 503, 504):
             raise RateLimitError(f"Gemini 서버가 바쁩니다 ({resp.status_code}). 잠시 쉬었다가 이어갑니다.")
         raise RuntimeError(f"Gemini API 오류 ({resp.status_code}): {resp.text[:200]}")

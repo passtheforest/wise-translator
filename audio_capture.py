@@ -22,6 +22,27 @@ FRAME_MS = 100
 FRAME_SAMPLES = TARGET_SAMPLE_RATE * FRAME_MS // 1000  # 1600 samples
 FRAME_BYTES = FRAME_SAMPLES * 2                        # 3200 bytes (16-bit mono)
 
+def mac_screen_capture_allowed(request: bool = False) -> Optional[bool]:
+    """앱 본체(파이썬 프로세스)에서 직접 권한을 확인/요청. macOS가 아니거나 확인 불가면 None."""
+    if platform.system() != "Darwin":
+        return None
+    try:
+        import ctypes
+        cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        fn = cg.CGRequestScreenCaptureAccess if request else cg.CGPreflightScreenCaptureAccess
+        fn.restype = ctypes.c_bool
+        return bool(fn())
+    except Exception:
+        return None
+
+
+MAC_PERMISSION_REQUESTED = "__MAC_PERMISSION_REQUESTED__"  # macOS 허용 창을 방금 띄움 → 우리 창은 띄우지 않음
+MAC_BUNDLE_ID = "com.passtheforest.soundtranslator"  # build_mac.sh의 --osx-bundle-identifier와 같아야 함
+
+# on_error로 이 값이 오면 화면에서 '권한 안내' 창을 띄움
+MAC_PERMISSION_ERROR = "__MAC_SCREEN_AUDIO_PERMISSION__"      # 화면 기록 방식(옛 macOS)에서 거절됨
+MAC_AUDIO_PERMISSION_ERROR = "__MAC_SYSTEM_AUDIO_PERMISSION__"  # 시스템 오디오 녹음 방식에서 거절됨
+
 
 def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = TARGET_SAMPLE_RATE) -> bytes:
     buf = io.BytesIO()
@@ -214,6 +235,8 @@ class SystemAudioCapturer:
     """
 
     MAX_RECONNECTS = 5
+    _tcc_reset_done = False
+    _audio_reset_done = False
 
     def __init__(
         self,
@@ -228,6 +251,8 @@ class SystemAudioCapturer:
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
         self._chunker = VADChunker(on_chunk=self._safe_chunk)
+        self._backend = ""
+        self._force_sck = False
 
     def _safe_chunk(self, wav: bytes) -> None:
         if not self._stop_event.is_set():
@@ -284,9 +309,28 @@ class SystemAudioCapturer:
             )
             return
 
+        state = self._ensure_macos_permission(tap_bin)
+        if state == "requested":
+            self.on_error(MAC_PERMISSION_REQUESTED)
+            return
+        if state == "audio_denied":
+            self.on_error(MAC_AUDIO_PERMISSION_ERROR)
+            return
+
         failures = 0
         while not self._stop_event.is_set():
             ok, err = self._run_macos_once(tap_bin)
+            if err in (MAC_PERMISSION_ERROR, MAC_AUDIO_PERMISSION_ERROR):
+                self.on_error(err)
+                return
+            if err == "__COREAUDIO_FAILED__" and not self._force_sck:
+                # 시스템 오디오 방식이 안 되는 맥 → 화면 기록 방식으로 한 번 더
+                self._force_sck = True
+                state = self._ensure_macos_permission(tap_bin)
+                if state == "requested":
+                    self.on_error(MAC_PERMISSION_REQUESTED)
+                    return
+                continue
             if self._stop_event.is_set():
                 return
             if not ok:
@@ -299,11 +343,66 @@ class SystemAudioCapturer:
             self.on_status(f"⚠️ 오디오 연결이 끊겨 다시 연결하는 중... ({failures}/{self.MAX_RECONNECTS})")
             time.sleep(1.0)
 
+    def _ensure_macos_permission(self, tap_bin: Path) -> str:
+        """'ok' = 허용됨(또는 확인 불가 → 일단 시도), 'requested' = macOS 허용 창을 방금 띄움."""
+        def ask(flag: str, timeout: float) -> str:
+            try:
+                out = subprocess.run([str(tap_bin), flag], capture_output=True, text=True, timeout=timeout)
+                return (out.stdout or "").strip()
+            except Exception:
+                return ""
+        self._backend = ask("--backend", 5) or "screencapture"
+        if self._force_sck:
+            self._backend = "screencapture"
+        if self._backend == "coreaudio":
+            return self._ensure_audio_capture_permission(ask)
+
+        state = ask("--preflight", 5)
+        if state == "GRANTED" or state == "":
+            return "ok"  # 확인이 안 되면 일단 시도해 보고, 실패하면 그때 안내
+
+        # 정식 개발자 서명이 없는 앱은 새 버전마다 macOS가 '다른 앱'으로 봐서,
+        # 설정에 켜져 있는 옛 허용 기록이 맞지 않아 계속 거절됩니다.
+        # 이 앱 자신의 기록만 지우면 macOS가 새로 허용 창을 띄워 줍니다.
+        if SystemAudioCapturer._tcc_reset_done:
+            # 이번 실행에서 이미 한 번 물었음 → macOS는 다시 묻지 않으므로 시도 후 우리 안내 창으로
+            return "ok"
+        if getattr(sys, "frozen", False):
+            try:
+                subprocess.run(["/usr/bin/tccutil", "reset", "ScreenCapture", MAC_BUNDLE_ID],
+                               capture_output=True, timeout=5)
+            except Exception:
+                pass
+        self.on_status("🔐 macOS 권한을 요청하는 중...")
+        SystemAudioCapturer._tcc_reset_done = True
+        if mac_screen_capture_allowed(request=True) is None:
+            ask("--request", 60)
+        return "requested"
+
+    def _ensure_audio_capture_permission(self, ask) -> str:
+        """시스템 오디오 녹음 권한 (macOS 14.2+). 허용 창의 답을 바로 받으므로 앱을 다시 켤 필요 없음."""
+        state = ask("--audio-preflight", 5)
+        if state == "GRANTED":
+            return "ok"
+        if state == "DENIED":
+            if getattr(sys, "frozen", False) and not SystemAudioCapturer._audio_reset_done:
+                # 새 버전 설치 뒤 남은 옛 기록일 수 있음 → 이 앱 기록만 지우고 다시 물음
+                SystemAudioCapturer._audio_reset_done = True
+                try:
+                    subprocess.run(["/usr/bin/tccutil", "reset", "AudioCapture", MAC_BUNDLE_ID],
+                                   capture_output=True, timeout=5)
+                except Exception:
+                    pass
+            else:
+                return "audio_denied"
+        self.on_status("🔐 macOS 창에서 [허용]을 눌러 주세요.")
+        return "ok" if ask("--audio-request", 200) == "GRANTED" else "audio_denied"
+
     def _run_macos_once(self, tap_bin: Path) -> tuple[bool, str]:
         """(처음 연결 성공 여부, 마지막 메시지). 연결 후 끊기면 (True, 이유)."""
         try:
             self._proc = subprocess.Popen(
-                [str(tap_bin)],
+                [str(tap_bin)] + (["--screencapture"] if self._force_sck else []),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
@@ -332,6 +431,8 @@ class SystemAudioCapturer:
                 msg = lines.get(timeout=0.3)
             except queue.Empty:
                 if proc.poll() is not None:
+                    if proc.returncode == 2:
+                        return False, MAC_PERMISSION_ERROR
                     return False, (
                         "macOS 화면 및 시스템 오디오 기록 권한이 필요할 수 있습니다.\n"
                         f"({last_msg or '오디오 도우미가 종료됨'})"
@@ -341,6 +442,13 @@ class SystemAudioCapturer:
                 continue
             if msg == "READY":
                 break
+            if msg == "PERMISSION_DENIED":
+                return False, MAC_PERMISSION_ERROR
+            if msg == "AUDIO_PERMISSION_DENIED":
+                return False, MAC_AUDIO_PERMISSION_ERROR
+            if msg.startswith("COREAUDIO_FAILED"):
+                last_msg = msg
+                return True, "__COREAUDIO_FAILED__"
             last_msg = msg
 
         self.on_status("🎧 시스템 오디오 연결됨 (macOS) · 듣는 중...")

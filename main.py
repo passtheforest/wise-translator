@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -27,13 +27,20 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizeGrip,
+    QMenu,
+    QSystemTrayIcon,
     QSlider,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from audio_capture import SystemAudioCapturer
+from audio_capture import (
+    MAC_AUDIO_PERMISSION_ERROR,
+    MAC_PERMISSION_ERROR,
+    MAC_PERMISSION_REQUESTED,
+    SystemAudioCapturer,
+)
 from config import (
     APP_VERSION,
     BILLING_URL,
@@ -47,7 +54,10 @@ from config import (
     reset_usage,
     save_config,
 )
+import requests
+
 from translator import (
+    ApiKeyError,
     CreditExhaustedError,
     ModelNotFoundError,
     RateLimitError,
@@ -70,6 +80,46 @@ class WorkerSignals(QObject):
     usage_updated = Signal()
     update_found = Signal(object, bool, str)    # UpdateInfo | None, manual_check, error_msg
     update_done = Signal(str)                   # 오류 메시지 ("" = 성공)
+
+
+API_KEY_ERROR = "__API_KEY__"
+MODEL_ERROR = "__MODEL__"
+MAC_SCREEN_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+MAC_AUDIO_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
+
+
+def make_tray_icon() -> QIcon:
+    """메뉴 막대용 엮인 별 (macOS는 흑백 템플릿 → 밝은/어두운 메뉴 막대에 맞춰 색이 바뀜)."""
+    import math
+    size = 44
+    pm = QPixmap(size, size)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c, r = size / 2, size * 0.46
+    pts = [(c + r * math.cos(-math.pi / 2 + i * 2 * math.pi / 5), c + 1.5 + r * math.sin(-math.pi / 2 + i * 2 * math.pi / 5)) for i in range(5)]
+    path = QPainterPath()
+    order = [0, 2, 4, 1, 3]
+    path.moveTo(*pts[order[0]])
+    for k in order[1:]:
+        path.lineTo(*pts[k])
+    path.closeSubpath()
+    p.setPen(QPen(QColor(0, 0, 0), size * 0.085, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.MiterJoin))
+    p.drawPath(path)
+    p.end()
+    icon = QIcon(pm)
+    if sys.platform == "darwin":
+        icon.setIsMask(True)
+    return icon
+
+
+def log_event(text: str) -> None:
+    """사용자에게는 짧게 알리고, 자세한 내용은 기록 파일에만 남김."""
+    try:
+        with open(USER_DATA_DIR / "app.log", "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} v{APP_VERSION} {text}\n")
+    except Exception:
+        pass
 
 
 NUM_WORKERS = 3          # 동시에 보내는 번역 요청 수
@@ -156,16 +206,25 @@ class TranslationSession:
                 if first:
                     self.signals.credit_exhausted.emit(self.id, str(exc))
                 self.stop_event.set()
-            except ModelNotFoundError as exc:
-                self.signals.error_occurred.emit(self.id, str(exc))
+            except (ModelNotFoundError, ApiKeyError) as exc:
+                with self._backoff_lock:
+                    first = not self._credit_reported
+                    self._credit_reported = True
+                if first:
+                    code = API_KEY_ERROR if isinstance(exc, ApiKeyError) else MODEL_ERROR
+                    self.signals.error_occurred.emit(self.id, code + str(exc))
                 self.stop_event.set()
             except RateLimitError as exc:
                 with self._backoff_lock:
                     self._backoff_step = min(self._backoff_step + 1, 4)
                     self._backoff_until = time.time() + 2 ** self._backoff_step  # 2·4·8·16초
                 self.signals.status_changed.emit(self.id, f"⏳ {exc}")
+            except (requests.RequestException, TimeoutError) as exc:
+                log_event(f"network: {exc!r}")
+                self.signals.status_changed.emit(self.id, "⚠️ 인터넷이 잠깐 불안정해요. 다음 문장부터 이어서 번역합니다.")
             except Exception as exc:
-                self.signals.status_changed.emit(self.id, f"번역 일시 오류: {str(exc)[:120]}")
+                log_event(f"translate: {exc!r}")
+                self.signals.status_changed.emit(self.id, "⚠️ 번역 중 잠깐 문제가 생겼어요. 이어서 시도합니다.")
             finally:
                 self.signals.result_ready.emit(self.id, seq, en or "", ko or "")
 
@@ -208,6 +267,15 @@ class SubtitleOverlay(QWidget):
         self.hint_label.setStyleSheet("color: rgba(255,255,255,0.55); font-size: 11px;")
         header.addWidget(self.hint_label)
         header.addStretch()
+        self.stop_btn = QPushButton("■ 중지")
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.setStyleSheet(
+            "QPushButton { color: rgba(255,255,255,0.75); background: rgba(255,255,255,0.10);"
+            " border: none; border-radius: 8px; padding: 2px 8px; font-size: 11px; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.85); color: white; }"
+        )
+        self.stop_btn.hide()
+        header.addWidget(self.stop_btn)
         inner.addLayout(header)
 
         self.text_label = QLabel("회의 소리를 기다리고 있습니다...")
@@ -289,7 +357,7 @@ class SubtitleOverlay(QWidget):
                 f"<div style='color:{ko_color}; font-size:{font_size}px; "
                 f"font-weight:700; line-height:1.35;'>{html.escape(ko)}</div>"
             )
-            if show_en and en:
+            if show_en and en and en.strip() != ko.strip():
                 en_html = (
                     f"<div style='color:{en_color}; font-size:{en_size}px; "
                     f"margin-bottom:2px;'>{html.escape(en)}</div>"
@@ -361,6 +429,7 @@ class SettingsDialog(QDialog):
 
         self.lang_combo = QComboBox()
         for label, val in [
+            ("자동 감지 (추천 · 한국어는 그대로)", "auto"),
             ("영어 (English)", "English"),
             ("일본어 (Japanese)", "Japanese"),
             ("중국어 (Chinese)", "Chinese"),
@@ -369,10 +438,10 @@ class SettingsDialog(QDialog):
             ("독일어 (German)", "German"),
         ]:
             self.lang_combo.addItem(label, val)
-        l_idx = self.lang_combo.findData(self.cfg.get("source_lang", "English"))
+        l_idx = self.lang_combo.findData(self.cfg.get("source_lang", "auto"))
         if l_idx >= 0:
             self.lang_combo.setCurrentIndex(l_idx)
-        form.addRow("회의 발화 언어", self.lang_combo)
+        form.addRow("말하는 언어", self.lang_combo)
 
         self.font_slider = QSlider(Qt.Orientation.Horizontal)
         self.font_slider.setRange(16, 40)
@@ -521,7 +590,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = load_config()
         self.setWindowTitle(f"슬기로운 소리번역기 v{APP_VERSION}")
-        self.resize(560, 540)
+        self.resize(430, 520)
+        self.setMinimumSize(340, 320)
 
         self.signals = WorkerSignals()
         self.signals.result_ready.connect(self._on_result_ready)
@@ -548,6 +618,8 @@ class MainWindow(QMainWindow):
         self._order_timer.timeout.connect(self._drain_results)
 
         self._build_ui()
+        self._build_tray()
+        self.overlay.stop_btn.clicked.connect(lambda: self.stop_capture())
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -581,23 +653,24 @@ class MainWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
+        # 버튼을 두 줄로 나눠 창을 좁게 줄여도 잘리지 않게 함
         tool_row = QHBoxLayout()
         self.overlay_toggle_btn = QPushButton("자막 창 보이기/숨기기")
         self.overlay_toggle_btn.clicked.connect(self.toggle_overlay)
         tool_row.addWidget(self.overlay_toggle_btn)
-
-        self.save_log_btn = QPushButton("💾 회의록 저장 (.txt)")
+        self.save_log_btn = QPushButton("💾 회의록 저장")
         self.save_log_btn.clicked.connect(self.save_transcript_file)
         tool_row.addWidget(self.save_log_btn)
+        layout.addLayout(tool_row)
 
-        self.settings_btn = QPushButton("⚙️ 설정 (API 키)")
+        tool_row2 = QHBoxLayout()
+        self.settings_btn = QPushButton("⚙️ 설정")
         self.settings_btn.clicked.connect(self.open_settings)
-        tool_row.addWidget(self.settings_btn)
-
+        tool_row2.addWidget(self.settings_btn)
         self.update_btn = QPushButton("🔄 업데이트")
         self.update_btn.clicked.connect(lambda: self.check_updates_async(manual=True))
-        tool_row.addWidget(self.update_btn)
-        layout.addLayout(tool_row)
+        tool_row2.addWidget(self.update_btn)
+        layout.addLayout(tool_row2)
 
         layout.addWidget(QLabel("실시간 회의록"))
         self.log_view = QTextEdit()
@@ -666,8 +739,12 @@ class MainWindow(QMainWindow):
         self.overlay.set_placeholder("오디오 연결 중... 회의 소리가 들리면 자막이 표시됩니다.")
         self.overlay.show()
         self.overlay.raise_()
-        # 자막 시작 시 메인 창은 자동으로 내려서 영상을 가리지 않도록 함
-        self.showMinimized()
+        self.overlay.stop_btn.show()
+        self._sync_tray()
+        # 자막이 시작되면 메인 창은 감추고 메뉴 막대(트레이)에서 다룸 — 내려가는 애니메이션 없음
+        if self.tray is not None:
+            self.hide()
+            self._tray_hint_once()
 
     def stop_capture(self, status: str = "중지됨 · 필요할 때 다시 시작하세요.") -> None:
         self.is_running = False
@@ -687,6 +764,8 @@ class MainWindow(QMainWindow):
             "QPushButton:hover { background-color:#1d4ed8; }"
         )
         self.status_label.setText(status)
+        self.overlay.stop_btn.hide()
+        self._sync_tray()
 
     def _is_current(self, session_id: int) -> bool:
         return self.session is not None and self.session.id == session_id
@@ -752,11 +831,81 @@ class MainWindow(QMainWindow):
     def _on_error(self, session_id: int, err: str) -> None:
         if not self._is_current(session_id):
             return
-        self.stop_capture("오류로 중지됨 · 내용을 확인한 뒤 다시 시작해 주세요.")
-        self.overlay.set_placeholder("자막이 멈췄습니다. 메인 창의 안내를 확인해 주세요.")
+        if err == MAC_PERMISSION_REQUESTED:
+            # macOS가 자기 허용 창을 띄웠으니 우리 창은 겹쳐 띄우지 않고 안내만 남김
+            self.stop_capture("🔐 macOS 창에서 [시스템 설정 열기] → '슬기로운 소리번역기'를 켠 뒤, 앱을 껐다가 다시 켜 주세요.")
+            self.overlay.hide()
+            self.showNormal()
+            return
+        self.stop_capture("자막을 멈췄어요 · 안내를 확인한 뒤 다시 시작해 주세요.")
+        self.overlay.hide()
         self.showNormal()
         self.raise_()
-        QMessageBox.critical(self, "자막 오류", err)
+        self.activateWindow()
+        log_event(f"error: {err}")
+
+        if err == MAC_AUDIO_PERMISSION_ERROR:
+            self._show_notice(
+                "시스템 소리를 들을 수 있도록 허용해 주세요",
+                "자막을 만들려면 이 앱이 컴퓨터에서 나오는 소리를 들을 수 있어야 해요.\n\n"
+                "1. 아래 [시스템 설정 열기]를 누르세요.\n"
+                "2. '시스템 오디오 녹음' 목록에서 '슬기로운 소리번역기'를 켜 주세요.\n"
+                "3. 다시 [▶ 실시간 자막 시작하기]를 누르세요.",
+                action=("시스템 설정 열기", lambda: webbrowser.open(MAC_AUDIO_SETTINGS_URL)),
+                icon=QMessageBox.Icon.Information,
+            )
+            return
+        if err == MAC_PERMISSION_ERROR:
+            self._show_notice(
+                "소리를 들을 수 있도록 허용해 주세요",
+                "자막을 만들려면 이 앱이 컴퓨터에서 나오는 소리를 들을 수 있어야 해요.\n\n"
+                "1. 아래 [시스템 설정 열기]를 누르세요.\n"
+                "2. '화면 및 시스템 오디오 기록' 목록에서 이 앱을 켜 주세요.\n"
+                "   (목록에 없으면 + 버튼으로 추가)\n"
+                "3. 앱을 완전히 껐다가 다시 켜 주세요.",
+                action=("시스템 설정 열기", lambda: webbrowser.open(MAC_SCREEN_SETTINGS_URL)),
+                icon=QMessageBox.Icon.Information,
+            )
+            return
+        if err.startswith(API_KEY_ERROR):
+            self._show_notice(
+                "Gemini API 키를 확인해 주세요",
+                "입력된 API 키로 번역 서버에 들어가지 못했어요.\n키가 정확한지, 사용이 중지되지 않았는지 확인해 주세요.",
+                detail=err[len(API_KEY_ERROR):],
+                action=("설정 열기", self.open_settings),
+            )
+            return
+        if err.startswith(MODEL_ERROR):
+            self._show_notice(
+                "번역 모델을 다시 골라 주세요",
+                "선택한 Gemini 모델을 지금은 쓸 수 없어요.\n설정에서 [목록 새로고침]을 누른 뒤 다른 모델을 골라 주세요.",
+                detail=err[len(MODEL_ERROR):],
+                action=("설정 열기", self.open_settings),
+            )
+            return
+        # 그 밖의 오류: 첫 줄만 보여 주고 나머지는 '자세히 보기'로
+        head, _, rest = err.partition("\n")
+        self._show_notice("자막을 멈췄어요", head, detail=rest.strip(" ()\n"))
+
+    def _show_notice(self, title: str, text: str, detail: str = "", action=None,
+                     icon=QMessageBox.Icon.Warning) -> None:
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setText(title)
+        box.setInformativeText(text)
+        if detail:
+            box.setDetailedText(detail)
+        action_btn = None
+        if action:
+            action_btn = box.addButton(action[0], QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("닫기", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(action_btn)
+        else:
+            box.addButton("확인", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if action_btn is not None and box.clickedButton() == action_btn:
+            action[1]()
 
     def save_transcript_file(self) -> None:
         if not self._transcript_lines:
@@ -873,10 +1022,80 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(600, QApplication.quit)
 
     def closeEvent(self, event) -> None:
+        # 창을 닫아도 메뉴 막대에 남아 있음. 완전히 끄려면 메뉴의 [종료]
+        if self.tray is not None and not self._quitting:
+            event.ignore()
+            self.hide()
+            self._tray_hint_once()
+            return
         if self.is_running:
             self.stop_capture()
         self.overlay.close()
         super().closeEvent(event)
+
+    # ---------------- 메뉴 막대 (트레이) ----------------
+    def _build_tray(self) -> None:
+        self.tray = None
+        self._quitting = False
+        self._tray_hint_shown = False
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(make_tray_icon(), self)
+        tray.setToolTip("슬기로운 소리번역기")
+        menu = QMenu()
+        self.tray_toggle_action = QAction("▶ 자막 시작", menu)
+        self.tray_toggle_action.triggered.connect(self.toggle_running)
+        menu.addAction(self.tray_toggle_action)
+        self.tray_overlay_action = QAction("자막 창 보이기/숨기기", menu)
+        self.tray_overlay_action.triggered.connect(self.toggle_overlay)
+        menu.addAction(self.tray_overlay_action)
+        menu.addSeparator()
+        open_action = QAction("메인 창 열기", menu)
+        open_action.triggered.connect(self.show_main_window)
+        menu.addAction(open_action)
+        settings_action = QAction("설정...", menu)
+        settings_action.triggered.connect(lambda: (self.show_main_window(), self.open_settings()))
+        menu.addAction(settings_action)
+        update_action = QAction("업데이트 확인", menu)
+        update_action.triggered.connect(lambda: self.check_updates_async(manual=True))
+        menu.addAction(update_action)
+        menu.addSeparator()
+        quit_action = QAction("종료", menu)
+        quit_action.triggered.connect(self.quit_app)
+        menu.addAction(quit_action)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_menu = menu
+        self.tray = tray
+
+    def _on_tray_activated(self, reason) -> None:
+        # 윈도우: 아이콘을 누르면 메인 창 (macOS는 누르면 메뉴가 열림)
+        if sys.platform != "darwin" and reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_main_window()
+
+    def _sync_tray(self) -> None:
+        if self.tray is not None:
+            self.tray_toggle_action.setText("■ 자막 중지" if self.is_running else "▶ 자막 시작")
+
+    def _tray_hint_once(self) -> None:
+        if self.tray is not None and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            where = "위쪽 메뉴 막대의 ☆" if sys.platform == "darwin" else "오른쪽 아래 알림 영역의 ☆"
+            self.tray.showMessage("슬기로운 소리번역기", f"{where} 아이콘에서 자막을 멈추거나 창을 다시 열 수 있어요.",
+                                  QSystemTrayIcon.MessageIcon.Information, 4000)
+
+    def show_main_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self) -> None:
+        self._quitting = True
+        if self.is_running:
+            self.stop_capture()
+        self.overlay.close()
+        QApplication.quit()
 
 
 def _install_crash_logger() -> None:
@@ -905,13 +1124,22 @@ def _install_crash_logger() -> None:
     threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value, args.exc_traceback, show=False)
 
 
+def _app_icon_path() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "icon.png"
+
+
 def main() -> None:
     _install_crash_logger()
     app = QApplication(sys.argv)
+    icon_path = _app_icon_path()
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
     app.setOrganizationName("passtheforest")
     app.setOrganizationDomain("passtheforest.com")
     app.setApplicationName("슬기로운소리번역기")
     app.setApplicationDisplayName("슬기로운 소리번역기")
+    app.setQuitOnLastWindowClosed(False)  # 창을 닫아도 메뉴 막대에 남아 있도록
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

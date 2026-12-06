@@ -19,3 +19,6 @@ meeting_logs/
 .DS_Store
 *.log
 배포파일/
+
+# 맥 빌드 결과
+WiseTranslator-macOS.zip
