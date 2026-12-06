@@ -204,7 +204,7 @@ class SubtitleOverlay(QWidget):
         inner.setSpacing(6)
 
         header = QHBoxLayout()
-        self.hint_label = QLabel("슬기로운 실시간 자막 (드래그하여 위치 이동)")
+        self.hint_label = QLabel("슬기로운 소리번역기 (드래그하여 위치 이동)")
         self.hint_label.setStyleSheet("color: rgba(255,255,255,0.55); font-size: 11px;")
         header.addWidget(self.hint_label)
         header.addStretch()
@@ -262,7 +262,7 @@ class SubtitleOverlay(QWidget):
             self.hint_label.setText(msg)
             self.hint_label.setStyleSheet("color: #fbbf24; font-size: 11px;")
         else:
-            self.hint_label.setText("슬기로운 실시간 자막 (드래그하여 위치 이동)")
+            self.hint_label.setText("슬기로운 소리번역기 (드래그하여 위치 이동)")
             self.hint_label.setStyleSheet("color: rgba(255,255,255,0.55); font-size: 11px;")
 
     def set_placeholder(self, msg: str) -> None:
@@ -319,7 +319,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("슬기로운번역기 - 설정")
+        self.setWindowTitle("슬기로운 소리번역기 - 설정")
         self.resize(540, 580)
         self.cfg = dict(cfg)
         self.models_loaded.connect(self._on_models_loaded)
@@ -520,7 +520,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.cfg = load_config()
-        self.setWindowTitle(f"슬기로운 실시간 자막 번역기 v{APP_VERSION}")
+        self.setWindowTitle(f"슬기로운 소리번역기 v{APP_VERSION}")
         self.resize(560, 540)
 
         self.signals = WorkerSignals()
@@ -556,7 +556,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(12)
 
-        title = QLabel("🎙️ 슬기로운 실시간 자막 번역기")
+        title = QLabel("🎙️ 슬기로운 소리번역기")
         title.setFont(QFont("Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic", 17, QFont.Weight.Bold))
         layout.addWidget(title)
 
@@ -910,8 +910,8 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setOrganizationName("passtheforest")
     app.setOrganizationDomain("passtheforest.com")
-    app.setApplicationName("슬기로운번역기")
-    app.setApplicationDisplayName("슬기로운번역기")
+    app.setApplicationName("슬기로운소리번역기")
+    app.setApplicationDisplayName("슬기로운 소리번역기")
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

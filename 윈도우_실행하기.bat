@@ -17,5 +17,5 @@ if not exist ".venv_win\Scripts\python.exe" (
     .venv_win\Scripts\python.exe -m pip install -r requirements.txt
 )
 
-echo [3/3] 슬기로운 실시간 자막 번역기를 실행합니다...
+echo [3/3] 슬기로운 소리번역기를 실행합니다...
 start "" .venv_win\Scripts\pythonw.exe main.py
