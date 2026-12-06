@@ -14,7 +14,7 @@ if not exist ".venv_win\Scripts\python.exe" (
     )
     echo [2/3] 필수 패키지(PySide6, PyAudioWPatch, requests)를 설치합니다...
     .venv_win\Scripts\python.exe -m pip install --upgrade pip
-    .venv_win\Scripts\python.exe -m pip install PySide6 requests PyAudioWPatch
+    .venv_win\Scripts\python.exe -m pip install -r requirements.txt
 )
 
 echo [3/3] 슬기로운 실시간 자막 번역기를 실행합니다...

@@ -24,17 +24,17 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install PySide6 requests PyAudioWPatch pyinstaller
+          pip install -r requirements.txt pyinstaller
 
       - name: Build Windows single EXE
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name "슬기로운실시간자막번역기" main.py
+          pyinstaller --noconfirm --windowed --onefile --name "WiseTranslator-Windows" main.py
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: dist/슬기로운실시간자막번역기.exe
+          path: dist/WiseTranslator-Windows.exe
 
   build-macos:
     runs-on: macos-latest
@@ -49,13 +49,13 @@ jobs:
 
       - name: Package macOS zip
         run: |
-          zip -r 슬기로운번역기_macOS.zip main.py audio_capture.py translator.py config.py updater.py requirements.txt README.md mac_audio_tap.swift mac_audio_tap 맥북_실행하기.command
+          zip -r WiseTranslator-macOS.zip main.py audio_capture.py translator.py config.py updater.py requirements.txt README.md mac_audio_tap.swift mac_audio_tap 맥북_실행하기.command
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-zip
-          path: 슬기로운번역기_macOS.zip
+          path: WiseTranslator-macOS.zip
 
   publish-release:
     needs: [build-windows, build-macos]
@@ -72,5 +72,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            artifacts/windows-exe/슬기로운실시간자막번역기.exe
-            artifacts/macos-zip/슬기로운번역기_macOS.zip
+            artifacts/windows-exe/WiseTranslator-Windows.exe
+            artifacts/macos-zip/WiseTranslator-macOS.zip

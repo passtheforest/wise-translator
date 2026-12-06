@@ -5,7 +5,7 @@ import platform
 import shutil
 from pathlib import Path
 
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.3.0"
 BILLING_URL = "https://aistudio.google.com/billing"
 USD_TO_KRW = 1400.0
 # GitHub 저장소를 만든 뒤 "아이디/저장소이름" 형식으로 채워두면 자동 업데이트가 동작합니다.

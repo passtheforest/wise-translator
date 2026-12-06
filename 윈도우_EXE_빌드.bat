@@ -5,7 +5,7 @@ cd /d "%~dp0"
 if not exist ".venv_win\Scripts\python.exe" (
     python -m venv .venv_win
     .venv_win\Scripts\python.exe -m pip install --upgrade pip
-    .venv_win\Scripts\python.exe -m pip install PySide6 requests PyAudioWPatch
+    .venv_win\Scripts\python.exe -m pip install -r requirements.txt
 )
 
 .venv_win\Scripts\python.exe -m pip install pyinstaller

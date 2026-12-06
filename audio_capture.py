@@ -1,15 +1,20 @@
-import audioop
+import array
 import io
 import math
 import platform
 import queue
-import struct
 import subprocess
 import sys
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Callable, Optional
+
+try:  # Python 3.13부터 audioop가 표준 라이브러리에서 빠짐 → audioop-lts 또는 순수 파이썬 대체
+    import audioop  # type: ignore
+except ImportError:  # pragma: no cover
+    audioop = None  # type: ignore
 
 APP_DIR = Path(__file__).resolve().parent
 TARGET_SAMPLE_RATE = 16000
@@ -29,39 +34,100 @@ def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = TARGET_SAMPLE_RATE) ->
 
 
 def rms_int16(pcm_bytes: bytes) -> float:
-    if len(pcm_bytes) < 2:
+    if audioop is not None:
+        return float(audioop.rms(pcm_bytes, 2)) if len(pcm_bytes) >= 2 else 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[: len(pcm_bytes) // 2 * 2])
+    if not samples:
         return 0.0
-    count = len(pcm_bytes) // 2
-    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
-    sq_sum = sum(s * s for s in samples)
-    return math.sqrt(sq_sum / count)
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
+def downmix_to_mono(raw: bytes, channels: int) -> bytes:
+    """16-bit 인터리브 PCM을 앞 2채널(좌/우) 평균으로 모노 변환."""
+    if channels <= 1:
+        return raw
+    if audioop is not None and channels == 2:
+        return audioop.tomono(raw, 2, 0.5, 0.5)
+    src = array.array("h")
+    src.frombytes(raw[: len(raw) // (2 * channels) * (2 * channels)])
+    left = src[0::channels]
+    right = src[1::channels]
+    out = array.array("h", ((l + r) // 2 for l, r in zip(left, right)))
+    return out.tobytes()
+
+
+class Resampler:
+    """임의 샘플레이트 → 16kHz 모노 변환 (audioop가 없으면 선형 보간)."""
+
+    def __init__(self, src_rate: int):
+        self.src_rate = src_rate
+        self._state = None
+        self._pos = 0.0
+        self._last = 0
+
+    def convert(self, mono: bytes) -> bytes:
+        if self.src_rate == TARGET_SAMPLE_RATE:
+            return mono
+        if audioop is not None:
+            out, self._state = audioop.ratecv(mono, 2, 1, self.src_rate, TARGET_SAMPLE_RATE, self._state)
+            return out
+        src = array.array("h")
+        src.frombytes(mono[: len(mono) // 2 * 2])
+        if not src:
+            return b""
+        step = self.src_rate / TARGET_SAMPLE_RATE
+        out = array.array("h")
+        pos = self._pos
+        n = len(src)
+        while pos < n:
+            i = int(pos)
+            frac = pos - i
+            a = src[i - 1] if i > 0 else self._last
+            b = src[i]
+            out.append(int(a + (b - a) * frac))
+            pos += step
+        self._pos = pos - n
+        self._last = src[-1]
+        return out.tobytes()
 
 
 class VADChunker:
     """
-    100ms 단위의 16kHz mono 16-bit PCM 프레임을 받아
-    음성 구간을 감지하고 자연스러운 발화 단위(WAV)로 잘라 콜백에 전달합니다.
+    100ms 단위 16kHz mono 16-bit PCM 프레임을 받아 발화 구간을 감지하고,
+    말이 쉬는 지점에서 잘라 WAV 조각으로 콜백에 전달합니다.
+
+    - 배경 소음 수준을 따라가는 자동 문턱값 (소리가 작은 노트북에서도 동작)
+    - 말 시작 직전 0.2초를 함께 붙여 첫 음절이 잘리지 않음
+    - 쉬지 않고 이어지는 강의는 최대 길이에 닿으면 마지막 1.2초 중 가장 조용한 곳에서 자름
     """
 
     def __init__(
         self,
         on_chunk: Callable[[bytes], None],
-        speech_threshold: float = 95.0,
-        silence_frames_to_flush: int = 3,   # 0.3초 침묵 시 즉시 문장 종료
-        min_speech_frames: int = 4,         # 최소 0.4초 이상 음성
-        max_chunk_frames: int = 18,         # 최대 1.8초마다 즉시 전송 (초저지연 실시간 자막)
+        silence_frames_to_flush: int = 4,   # 0.4초 쉬면 문장 끝으로 봄
+        min_speech_frames: int = 3,         # 0.3초 미만 소리는 버림 (딸깍 소리 등)
+        max_chunk_frames: int = 45,         # 최대 4.5초 단위
+        preroll_frames: int = 2,
     ):
         self.on_chunk = on_chunk
-        self.speech_threshold = speech_threshold
         self.silence_frames_to_flush = silence_frames_to_flush
         self.min_speech_frames = min_speech_frames
         self.max_chunk_frames = max_chunk_frames
+        self.preroll_frames = preroll_frames
 
         self._buffer = bytearray()
         self._frames: list[bytes] = []
+        self._levels: list[float] = []
+        self._preroll: list[tuple[bytes, float]] = []
         self._speech_count = 0
         self._silence_count = 0
         self._in_speech = False
+        self._noise_floor = 40.0
+
+    @property
+    def threshold(self) -> float:
+        return max(45.0, min(300.0, self._noise_floor * 2.2))
 
     def feed(self, pcm_bytes: bytes) -> None:
         self._buffer.extend(pcm_bytes)
@@ -72,33 +138,65 @@ class VADChunker:
 
     def _process_frame(self, frame: bytes) -> None:
         level = rms_int16(frame)
-        is_speech = level >= self.speech_threshold
+        is_speech = level >= self.threshold
+        if not is_speech:
+            # 조용한 구간의 소리 크기를 천천히 따라감
+            self._noise_floor = self._noise_floor * 0.95 + max(level, 5.0) * 0.05
 
         if not self._in_speech:
             if is_speech:
                 self._in_speech = True
-                self._frames = [frame]
+                self._frames = [f for f, _ in self._preroll] + [frame]
+                self._levels = [lv for _, lv in self._preroll] + [level]
                 self._speech_count = 1
                 self._silence_count = 0
+                self._preroll = []
+            else:
+                self._preroll.append((frame, level))
+                if len(self._preroll) > self.preroll_frames:
+                    self._preroll.pop(0)
             return
 
         self._frames.append(frame)
+        self._levels.append(level)
         if is_speech:
             self._speech_count += 1
             self._silence_count = 0
         else:
             self._silence_count += 1
 
-        if len(self._frames) >= self.max_chunk_frames:
+        if self._silence_count >= self.silence_frames_to_flush:
             self._flush()
-        elif self._silence_count >= self.silence_frames_to_flush:
-            self._flush()
+        elif len(self._frames) >= self.max_chunk_frames:
+            self._split_at_quietest()
+
+    def _split_at_quietest(self) -> None:
+        window = 12
+        start = max(1, len(self._frames) - window)
+        cut = min(range(start, len(self._frames)), key=lambda i: self._levels[i])
+        head, tail = self._frames[:cut + 1], self._frames[cut + 1:]
+        tail_levels = self._levels[cut + 1:]
+        self._emit(head)
+        # 남은 부분은 다음 조각의 시작으로 이어감
+        self._frames = tail
+        self._levels = tail_levels
+        thr = self.threshold
+        self._speech_count = sum(1 for lv in tail_levels if lv >= thr)
+        self._silence_count = 0
+        self._in_speech = True
+
+    def _emit(self, frames: list[bytes]) -> None:
+        if not frames:
+            return
+        self.on_chunk(pcm_to_wav_bytes(b"".join(frames)))
 
     def _flush(self) -> None:
         if self._speech_count >= self.min_speech_frames:
-            pcm = b"".join(self._frames)
-            self.on_chunk(pcm_to_wav_bytes(pcm))
-        self._frames.clear()
+            # 끝의 침묵은 잘라서 보냄 (전송량·처리 시간 감소)
+            keep = len(self._frames) - max(0, self._silence_count - 1)
+            self._emit(self._frames[:keep])
+        self._frames = []
+        self._levels = []
         self._speech_count = 0
         self._silence_count = 0
         self._in_speech = False
@@ -112,7 +210,10 @@ class SystemAudioCapturer:
     """
     Windows(WASAPI Loopback) 및 macOS(ScreenCaptureKit Swift 헬퍼)에서
     시스템 오디오를 캡처해 VADChunker로 전달합니다.
+    연결이 끊기면 몇 번까지 스스로 다시 연결합니다.
     """
+
+    MAX_RECONNECTS = 5
 
     def __init__(
         self,
@@ -126,7 +227,11 @@ class SystemAudioCapturer:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
-        self._chunker = VADChunker(on_chunk=self.on_wav_chunk)
+        self._chunker = VADChunker(on_chunk=self._safe_chunk)
+
+    def _safe_chunk(self, wav: bytes) -> None:
+        if not self._stop_event.is_set():
+            self.on_wav_chunk(wav)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -145,21 +250,24 @@ class SystemAudioCapturer:
         self._thread.start()
 
     def stop(self) -> None:
+        """화면이 굳지 않도록 기다리지 않고 바로 돌아옵니다."""
         self._stop_event.set()
-        if self._proc and self._proc.poll() is None:
+        self._kill_proc()
+
+    def _kill_proc(self) -> None:
+        proc = self._proc
+        if proc and proc.poll() is None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2)
+                proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
         self._proc = None
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2)
-        self._chunker.flush_remaining()
 
+    # ---------------- macOS ----------------
     def _get_macos_tap_binary(self) -> Path:
         if getattr(sys, "frozen", False):
             base = Path(sys._MEIPASS)  # type: ignore[attr-defined]
@@ -171,11 +279,28 @@ class SystemAudioCapturer:
         tap_bin = self._get_macos_tap_binary()
         if not tap_bin.exists():
             self.on_error(
-                "macOS 오디오 캡처 도우미(mac_audio_tap)가 없습니다. "
-                "터미널에서 build_mac.sh를 실행하거나 swiftc로 컴파일해 주세요."
+                "macOS 오디오 캡처 도우미(mac_audio_tap)가 없습니다.\n"
+                "'맥북_실행하기.command'로 실행하면 자동으로 만들어집니다."
             )
             return
 
+        failures = 0
+        while not self._stop_event.is_set():
+            ok, err = self._run_macos_once(tap_bin)
+            if self._stop_event.is_set():
+                return
+            if not ok:
+                self.on_error(err)
+                return
+            failures += 1
+            if failures > self.MAX_RECONNECTS:
+                self.on_error("시스템 오디오 연결이 계속 끊깁니다. 앱을 다시 시작해 주세요.\n(" + err + ")")
+                return
+            self.on_status(f"⚠️ 오디오 연결이 끊겨 다시 연결하는 중... ({failures}/{self.MAX_RECONNECTS})")
+            time.sleep(1.0)
+
+    def _run_macos_once(self, tap_bin: Path) -> tuple[bool, str]:
+        """(처음 연결 성공 여부, 마지막 메시지). 연결 후 끊기면 (True, 이유)."""
         try:
             self._proc = subprocess.Popen(
                 [str(tap_bin)],
@@ -184,41 +309,54 @@ class SystemAudioCapturer:
                 bufsize=0,
             )
         except Exception as exc:
-            self.on_error(f"macOS 오디오 캡처 실행 실패: {exc}")
-            return
+            return False, f"macOS 오디오 캡처 실행 실패: {exc}"
+        proc = self._proc
 
-        # stderr에서 READY 또는 에러 확인
-        ready_q: queue.Queue[str] = queue.Queue()
+        lines: queue.Queue[str] = queue.Queue()
 
         def read_stderr():
-            assert self._proc and self._proc.stderr
-            for raw in iter(self._proc.stderr.readline, b""):
+            assert proc.stderr
+            for raw in iter(proc.stderr.readline, b""):
                 line = raw.decode("utf-8", errors="replace").strip()
                 if line:
-                    ready_q.put(line)
+                    lines.put(line)
 
         threading.Thread(target=read_stderr, daemon=True).start()
 
-        try:
-            first_msg = ready_q.get(timeout=8)
-            if first_msg != "READY":
-                self.on_error(
-                    f"macOS 화면/오디오 기록 권한이 필요할 수 있습니다.\n({first_msg})"
-                )
-                return
-        except queue.Empty:
-            self.on_error("macOS 오디오 캡처 초기화 시간 초과 (권한 팝업을 확인해 주세요).")
-            return
+        deadline = time.time() + 12
+        last_msg = ""
+        while True:
+            if self._stop_event.is_set():
+                return True, ""
+            try:
+                msg = lines.get(timeout=0.3)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    return False, (
+                        "macOS 화면 및 시스템 오디오 기록 권한이 필요할 수 있습니다.\n"
+                        f"({last_msg or '오디오 도우미가 종료됨'})"
+                    )
+                if time.time() > deadline:
+                    return False, "macOS 오디오 캡처 초기화 시간 초과 (권한 팝업을 확인해 주세요)."
+                continue
+            if msg == "READY":
+                break
+            last_msg = msg
 
-        self.on_status("시스템 오디오 연결됨 (macOS) · 듣는 중...")
-        assert self._proc.stdout is not None
-
+        self.on_status("🎧 시스템 오디오 연결됨 (macOS) · 듣는 중...")
+        assert proc.stdout is not None
         while not self._stop_event.is_set():
-            data = self._proc.stdout.read(FRAME_BYTES)
+            data = proc.stdout.read(FRAME_BYTES)
             if not data:
                 break
             self._chunker.feed(data)
 
+        reason = ""
+        while not lines.empty():
+            reason = lines.get_nowait()
+        return True, reason or "오디오 도우미 종료"
+
+    # ---------------- Windows ----------------
     def _run_windows(self) -> None:
         try:
             import pyaudiowpatch as pyaudio  # type: ignore
@@ -229,28 +367,46 @@ class SystemAudioCapturer:
             )
             return
 
+        failures = 0
+        while not self._stop_event.is_set():
+            ok, err = self._run_windows_once(pyaudio)
+            if self._stop_event.is_set():
+                return
+            if not ok:
+                failures += 1
+                if failures > self.MAX_RECONNECTS:
+                    self.on_error(err)
+                    return
+            else:
+                failures = 0
+            self.on_status("🔄 오디오 장치를 다시 연결하는 중...")
+            time.sleep(1.0)
+
+    def _run_windows_once(self, pyaudio) -> tuple[bool, str]:
+        """스피커가 바뀌면 (True, '')로 돌아와 다시 연결. 오류는 (False, 메시지)."""
         p = pyaudio.PyAudio()
         stream = None
         try:
             wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-            default_speakers = p.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+            default_index = wasapi_info["defaultOutputDevice"]
+            speakers = p.get_device_info_by_index(default_index)
 
-            if not default_speakers.get("isLoopbackDevice", False):
+            if not speakers.get("isLoopbackDevice", False):
                 loopback = None
                 for dev in p.get_loopback_device_info_generator():
-                    if default_speakers["name"] in dev["name"]:
+                    if speakers["name"] in dev["name"]:
                         loopback = dev
                         break
                 if loopback is None:
                     loopback = next(p.get_loopback_device_info_generator(), None)
                 if loopback is None:
-                    self.on_error("Windows 기본 스피커의 루프백 장치를 찾을 수 없습니다.")
-                    return
-                default_speakers = loopback
+                    return False, "Windows 기본 스피커의 루프백 장치를 찾을 수 없습니다."
+                speakers = loopback
 
-            src_rate = int(default_speakers["defaultSampleRate"])
-            src_channels = int(default_speakers["maxInputChannels"])
+            src_rate = int(speakers["defaultSampleRate"])
+            src_channels = max(1, int(speakers["maxInputChannels"]))
             chunk_frames = max(1024, int(src_rate * 0.1))
+            resampler = Resampler(src_rate)
 
             stream = p.open(
                 format=pyaudio.paInt16,
@@ -258,32 +414,37 @@ class SystemAudioCapturer:
                 rate=src_rate,
                 frames_per_buffer=chunk_frames,
                 input=True,
-                input_device_index=default_speakers["index"],
+                input_device_index=speakers["index"],
             )
 
-            self.on_status(f"시스템 오디오 연결됨 ({default_speakers['name']}) · 듣는 중...")
-            rate_state = None
+            self.on_status(f"🎧 시스템 오디오 연결됨 ({speakers['name']}) · 듣는 중...")
+            last_check = time.time()
 
             while not self._stop_event.is_set():
-                raw = stream.read(chunk_frames, exception_on_overflow=False)
-                if src_channels == 2:
-                    raw = audioop.tomono(raw, 2, 0.5, 0.5)
-                elif src_channels > 2:
-                    # 4/6/8채널 서라운드 장치 안전 처리: 앞 2채널(좌/우)만 추출 후 모노 합성
-                    sample_count = len(raw) // (2 * src_channels)
-                    stereo = bytearray(sample_count * 4)
-                    step = 2 * src_channels
-                    for i in range(sample_count):
-                        off = i * step
-                        stereo[i * 4 : i * 4 + 4] = raw[off : off + 4]
-                    raw = audioop.tomono(bytes(stereo), 2, 0.5, 0.5)
-                if src_rate != TARGET_SAMPLE_RATE:
-                    raw, rate_state = audioop.ratecv(
-                        raw, 2, 1, src_rate, TARGET_SAMPLE_RATE, rate_state
-                    )
-                self._chunker.feed(raw)
+                # 스피커에 아무 소리도 없으면 WASAPI 루프백은 데이터를 주지 않으므로 기다림
+                if stream.get_read_available() < chunk_frames:
+                    time.sleep(0.02)
+                else:
+                    raw = stream.read(chunk_frames, exception_on_overflow=False)
+                    mono = downmix_to_mono(raw, src_channels)
+                    self._chunker.feed(resampler.convert(mono))
+
+                # 5초마다 기본 스피커가 바뀌었는지 확인 (이어폰 연결 등)
+                if time.time() - last_check > 5:
+                    last_check = time.time()
+                    try:
+                        p2 = pyaudio.PyAudio()
+                        try:
+                            now_index = p2.get_host_api_info_by_type(pyaudio.paWASAPI)["defaultOutputDevice"]
+                        finally:
+                            p2.terminate()
+                        if now_index != default_index:
+                            return True, ""
+                    except Exception:
+                        pass
+            return True, ""
         except Exception as exc:
-            self.on_error(f"Windows 오디오 캡처 오류: {exc}")
+            return False, f"Windows 오디오 캡처 오류: {exc}"
         finally:
             if stream is not None:
                 try:
@@ -291,4 +452,7 @@ class SystemAudioCapturer:
                     stream.close()
                 except Exception:
                     pass
-            p.terminate()
+            try:
+                p.terminate()
+            except Exception:
+                pass

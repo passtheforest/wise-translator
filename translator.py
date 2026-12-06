@@ -2,6 +2,7 @@ import base64
 import json
 import re
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import List, Tuple
 import requests
 from config import record_usage
@@ -20,6 +21,47 @@ def _get_http_session() -> requests.Session:
 
 class CreditExhaustedError(RuntimeError):
     """Gemini 선불 크레딧 소진 또는 결제/할당량 제한 시 발생."""
+
+
+class RateLimitError(RuntimeError):
+    """429·5xx: 잠깐 쉬었다가 다시 보내야 하는 경우."""
+
+
+class ModelNotFoundError(RuntimeError):
+    """설정된 모델 이름이 더 이상 없을 때 (404)."""
+
+
+# 측정해 보면 대부분 1~2.5초 안에 오지만, 가끔 10초 넘게 걸리는 응답이 섞여 자막이 밀립니다.
+# 그래서 HEDGE_AFTER초 안에 답이 없으면 같은 요청을 한 번 더 보내고 먼저 온 답을 씁니다.
+HEDGE_AFTER = 3.0
+REQUEST_TIMEOUT = 9.0
+_hedge_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gemini")
+_NO_THINKING_CONFIG: set = set()
+
+
+def _post_once(endpoint: str, payload: dict) -> requests.Response:
+    return _get_http_session().post(endpoint, json=payload, timeout=REQUEST_TIMEOUT)
+
+
+def _post_hedged(endpoint: str, payload: dict) -> requests.Response:
+    first = _hedge_pool.submit(_post_once, endpoint, payload)
+    done, _ = wait([first], timeout=HEDGE_AFTER)
+    if done:
+        return first.result()
+    second = _hedge_pool.submit(_post_once, endpoint, payload)
+    futures = [first, second]
+    last_exc: Exception | None = None
+    while futures:
+        done, pending = wait(futures, timeout=REQUEST_TIMEOUT + 1, return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for f in done:
+            futures.remove(f)
+            try:
+                return f.result()
+            except Exception as exc:  # 한쪽이 실패해도 다른 쪽을 기다림
+                last_exc = exc
+    raise last_exc or TimeoutError("Gemini 응답 시간 초과")
 
 
 def _is_credit_exhausted(status_code: int, body_text: str) -> bool:
@@ -301,21 +343,28 @@ def transcribe_and_translate_audio(
         "generationConfig": gen_config,
     }
 
-    sess = _get_http_session()
-    resp = sess.post(endpoint, json=payload, timeout=15)
-    # 일부 모델에서 thinkingConfig를 지원하지 않아 400이 나면 제거 후 1회 재시도
-    if resp.status_code == 400 and "thinkingConfig" in gen_config:
+    if model in _NO_THINKING_CONFIG:
         gen_config.pop("thinkingConfig", None)
-        resp = sess.post(endpoint, json=payload, timeout=15)
+
+    resp = _post_hedged(endpoint, payload)
+    # 일부 모델에서 thinkingConfig를 지원하지 않아 400이 나면 제거 후 1회 재시도 (이후로는 처음부터 빼고 보냄)
+    if resp.status_code == 400 and "thinkingConfig" in gen_config:
+        _NO_THINKING_CONFIG.add(model)
+        gen_config.pop("thinkingConfig", None)
+        resp = _post_hedged(endpoint, payload)
     if not resp.ok:
         if _is_credit_exhausted(resp.status_code, resp.text):
             raise CreditExhaustedError(
                 f"Gemini 선불 크레딧이 모두 소진되었거나 결제 확인이 필요합니다 ({resp.status_code})."
             )
-        if resp.status_code in (400, 403):
+        if resp.status_code == 404:
+            raise ModelNotFoundError(
+                f"선택한 Gemini 모델({model})을 쓸 수 없습니다. [설정]에서 '목록 새로고침' 후 다른 모델을 골라 주세요."
+            )
+        if resp.status_code in (400, 401, 403):
             raise RuntimeError(f"Gemini API 키 또는 요청 오류 ({resp.status_code}): {resp.text[:200]}")
-        if resp.status_code == 429:
-            raise RuntimeError("Gemini API 요청 한도 초과 (429). 잠시 후 자동 재시도합니다.")
+        if resp.status_code in (429, 500, 502, 503, 504):
+            raise RateLimitError(f"Gemini 서버가 바쁩니다 ({resp.status_code}). 잠시 쉬었다가 이어갑니다.")
         raise RuntimeError(f"Gemini API 오류 ({resp.status_code}): {resp.text[:200]}")
 
     data = resp.json()
@@ -341,7 +390,12 @@ def transcribe_and_translate_audio(
         m = re.search(r"\{.*\}", raw_text, re.DOTALL)
         if not m:
             return "", ""
-        parsed = json.loads(m.group(0))
+        try:
+            parsed = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return "", ""
+    if not isinstance(parsed, dict):
+        return "", ""
 
     en_text = (parsed.get("en") or "").strip()
     if not en_text:

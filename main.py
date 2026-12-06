@@ -1,8 +1,11 @@
 import datetime
 import html
+import platform
 import queue
 import sys
 import threading
+import time
+import traceback
 import webbrowser
 from pathlib import Path
 from typing import List, Tuple
@@ -37,13 +40,20 @@ from config import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODELS,
     LOGS_DIR,
+    USER_DATA_DIR,
     USD_TO_KRW,
     load_config,
     load_usage,
     reset_usage,
     save_config,
 )
-from translator import CreditExhaustedError, fetch_available_gemini_models, transcribe_and_translate_audio
+from translator import (
+    CreditExhaustedError,
+    ModelNotFoundError,
+    RateLimitError,
+    fetch_available_gemini_models,
+    transcribe_and_translate_audio,
+)
 from updater import (
     UpdateInfo,
     can_self_replace_windows_exe,
@@ -53,12 +63,111 @@ from updater import (
 
 
 class WorkerSignals(QObject):
-    subtitle_ready = Signal(str, str)   # en, ko
-    status_changed = Signal(str)
-    error_occurred = Signal(str)
-    credit_exhausted = Signal(str)
+    result_ready = Signal(int, int, str, str)   # session_id, seq, en, ko  (빈 문자열 = 이 조각은 자막 없음)
+    status_changed = Signal(int, str)           # session_id, msg
+    error_occurred = Signal(int, str)           # session_id, msg
+    credit_exhausted = Signal(int, str)
     usage_updated = Signal()
-    update_found = Signal(object, bool)  # UpdateInfo | None, manual_check
+    update_found = Signal(object, bool, str)    # UpdateInfo | None, manual_check, error_msg
+    update_done = Signal(str)                   # 오류 메시지 ("" = 성공)
+
+
+NUM_WORKERS = 3          # 동시에 보내는 번역 요청 수
+MAX_BACKLOG = 6          # 밀린 소리가 이보다 많으면 가장 오래된 것부터 건너뜀 (약 20초 분량)
+STALL_SKIP_SEC = 14.0    # 한 조각의 답이 이만큼 안 오면 건너뛰고 다음 자막을 보여 줌
+
+
+class TranslationSession:
+    """
+    '시작'을 한 번 누를 때마다 새로 만들어지는 번역 묶음.
+    중지 후 곧바로 다시 시작해도 이전 묶음의 늦은 결과가 섞이지 않도록 session_id로 구분합니다.
+    """
+
+    def __init__(self, session_id: int, cfg: dict, signals: WorkerSignals, get_context):
+        self.id = session_id
+        self.cfg = cfg
+        self.signals = signals
+        self.get_context = get_context
+        self.stop_event = threading.Event()
+        self._queue: "queue.Queue[Tuple[int, bytes]]" = queue.Queue()
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+        self._backoff_until = 0.0
+        self._backoff_lock = threading.Lock()
+        self._backoff_step = 0
+        self._credit_reported = False
+        self.capturer: SystemAudioCapturer | None = None
+
+    def start(self) -> None:
+        for _ in range(NUM_WORKERS):
+            threading.Thread(target=self._worker, daemon=True).start()
+        self.capturer = SystemAudioCapturer(
+            on_wav_chunk=self._enqueue,
+            on_status=lambda s: self.signals.status_changed.emit(self.id, s),
+            on_error=lambda e: self.signals.error_occurred.emit(self.id, e),
+        )
+        self.capturer.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        cap, self.capturer = self.capturer, None
+        if cap:
+            threading.Thread(target=cap.stop, daemon=True).start()
+
+    def _enqueue(self, wav_bytes: bytes) -> None:
+        if self.stop_event.is_set():
+            return
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        self._queue.put((seq, wav_bytes))
+        # 너무 밀렸으면 가장 오래된 조각을 건너뜀 (건너뛴 순번도 알려서 자막 순서가 막히지 않게 함)
+        while self._queue.qsize() > MAX_BACKLOG:
+            try:
+                old_seq, _ = self._queue.get_nowait()
+                self.signals.result_ready.emit(self.id, old_seq, "", "")
+            except queue.Empty:
+                break
+
+    def _worker(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                seq, wav_bytes = self._queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+
+            en, ko = "", ""
+            try:
+                wait_s = self._backoff_until - time.time()
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                if self.stop_event.is_set():
+                    break
+                self.signals.status_changed.emit(self.id, "🎙️ 음성 감지됨 · 번역 중...")
+                en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, self.get_context())
+                self.signals.usage_updated.emit()
+                with self._backoff_lock:
+                    self._backoff_step = 0
+                self.signals.status_changed.emit(self.id, "🎧 시스템 오디오 듣는 중...")
+            except CreditExhaustedError as exc:
+                with self._backoff_lock:
+                    first = not self._credit_reported
+                    self._credit_reported = True
+                if first:
+                    self.signals.credit_exhausted.emit(self.id, str(exc))
+                self.stop_event.set()
+            except ModelNotFoundError as exc:
+                self.signals.error_occurred.emit(self.id, str(exc))
+                self.stop_event.set()
+            except RateLimitError as exc:
+                with self._backoff_lock:
+                    self._backoff_step = min(self._backoff_step + 1, 4)
+                    self._backoff_until = time.time() + 2 ** self._backoff_step  # 2·4·8·16초
+                self.signals.status_changed.emit(self.id, f"⏳ {exc}")
+            except Exception as exc:
+                self.signals.status_changed.emit(self.id, f"번역 일시 오류: {str(exc)[:120]}")
+            finally:
+                self.signals.result_ready.emit(self.id, seq, en or "", ko or "")
 
 
 class SubtitleOverlay(QWidget):
@@ -146,6 +255,15 @@ class SubtitleOverlay(QWidget):
         if len(self._history) > 2:
             self._history = self._history[-2:]
         self._render()
+
+    def set_status(self, msg: str) -> None:
+        """재연결·대기 같은 상태를 자막 창 머리줄에 잠깐 보여 줌 (빈 문자열이면 원래 안내로)."""
+        if msg:
+            self.hint_label.setText(msg)
+            self.hint_label.setStyleSheet("color: #fbbf24; font-size: 11px;")
+        else:
+            self.hint_label.setText("슬기로운 실시간 자막 (드래그하여 위치 이동)")
+            self.hint_label.setStyleSheet("color: rgba(255,255,255,0.55); font-size: 11px;")
 
     def set_placeholder(self, msg: str) -> None:
         self._history.clear()
@@ -406,24 +524,28 @@ class MainWindow(QMainWindow):
         self.resize(560, 540)
 
         self.signals = WorkerSignals()
-        self.signals.subtitle_ready.connect(self._on_subtitle_ready)
+        self.signals.result_ready.connect(self._on_result_ready)
         self.signals.status_changed.connect(self._on_status_changed)
         self.signals.error_occurred.connect(self._on_error)
         self.signals.credit_exhausted.connect(self._on_credit_exhausted)
         self.signals.update_found.connect(self._on_update_result)
+        self.signals.update_done.connect(self._on_update_done)
 
         self.overlay = SubtitleOverlay(self.cfg)
-        self.capturer: SystemAudioCapturer | None = None
+        self.session: TranslationSession | None = None
+        self._session_counter = 0
         self.is_running = False
-        # 실시간 지연 누적 방지: 큐 크기를 3으로 제한하고 3개 워커가 병렬로 처리
-        self._audio_queue: queue.Queue[Tuple[int, bytes]] = queue.Queue(maxsize=3)
-        self._worker_stop = threading.Event()
-        self._worker_threads: List[threading.Thread] = []
-        self._seq_counter = 0
-        self._last_emitted_seq = 0
-        self._context_lock = threading.Lock()
+        # 자막은 소리가 들어온 순서대로 보여 줌: 먼저 도착한 뒤 문장은 앞 문장을 잠깐 기다림
+        self._next_seq = 1
+        self._results: dict[int, Tuple[str, str]] = {}
+        self._waiting_since = time.time()
         self._recent_context: List[str] = []
         self._transcript_lines: List[str] = []
+        self._update_in_progress = False
+
+        self._order_timer = QTimer(self)
+        self._order_timer.setInterval(500)
+        self._order_timer.timeout.connect(self._drain_results)
 
         self._build_ui()
 
@@ -498,6 +620,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg = load_config()
             self.overlay.apply_style(self.cfg)
+            if self.session:
+                self.session.cfg = self.cfg  # 번역 중에 바꾼 모델·용어집도 바로 반영
             self.status_label.setText("설정이 저장되었습니다.")
 
     def toggle_running(self) -> None:
@@ -522,27 +646,16 @@ class MainWindow(QMainWindow):
             self.open_settings()
             return
 
-        while not self._audio_queue.empty():
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
-
-        self._worker_stop.clear()
-        self._seq_counter = 0
-        self._last_emitted_seq = 0
-        self._worker_threads = []
-        for _ in range(3):
-            t = threading.Thread(target=self._translation_worker, daemon=True)
-            t.start()
-            self._worker_threads.append(t)
-
-        self.capturer = SystemAudioCapturer(
-            on_wav_chunk=self._enqueue_audio,
-            on_status=lambda s: self.signals.status_changed.emit(s),
-            on_error=lambda e: self.signals.error_occurred.emit(e),
+        self._session_counter += 1
+        self._next_seq = 1
+        self._results = {}
+        self._waiting_since = time.time()
+        self._recent_context = []
+        self.session = TranslationSession(
+            self._session_counter, self.cfg, self.signals, lambda: list(self._recent_context[-2:])
         )
-        self.capturer.start()
+        self.session.start()
+        self._order_timer.start()
 
         self.is_running = True
         self.start_btn.setText("⏹  실시간 자막 중지하기")
@@ -556,76 +669,75 @@ class MainWindow(QMainWindow):
         # 자막 시작 시 메인 창은 자동으로 내려서 영상을 가리지 않도록 함
         self.showMinimized()
 
-    def stop_capture(self) -> None:
+    def stop_capture(self, status: str = "중지됨 · 필요할 때 다시 시작하세요.") -> None:
         self.is_running = False
-        self._worker_stop.set()
-        if self.capturer:
-            self.capturer.stop()
-            self.capturer = None
+        self._order_timer.stop()
+        if self.session:
+            self.session.stop()
+            self.session = None
+        # 이미 도착해 있던 자막은 마저 보여 줌
+        for seq in sorted(self._results):
+            en, ko = self._results[seq]
+            if en and ko:
+                self._show_subtitle(en, ko)
+        self._results = {}
         self.start_btn.setText("▶  실시간 자막 시작하기")
         self.start_btn.setStyleSheet(
             "QPushButton { background-color:#2563eb; color:white; font-size:16px; font-weight:bold; border-radius:10px; }"
             "QPushButton:hover { background-color:#1d4ed8; }"
         )
-        self.status_label.setText("중지됨 · 필요할 때 다시 시작하세요.")
+        self.status_label.setText(status)
 
-    def _enqueue_audio(self, wav_bytes: bytes) -> None:
-        self._seq_counter += 1
-        seq = self._seq_counter
-        # 큐가 차면 오래된 음성을 즉시 버려 "한참 지난 대사가 뒤늦게 나오는" 지연 누적을 원천 차단
-        while self._audio_queue.full():
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
-        try:
-            self._audio_queue.put_nowait((seq, wav_bytes))
-        except queue.Full:
-            pass
+    def _is_current(self, session_id: int) -> bool:
+        return self.session is not None and self.session.id == session_id
 
-    def _translation_worker(self) -> None:
-        while not self._worker_stop.is_set():
-            try:
-                seq, wav_bytes = self._audio_queue.get(timeout=0.3)
-            except queue.Empty:
-                continue
+    def _on_result_ready(self, session_id: int, seq: int, en: str, ko: str) -> None:
+        if not self._is_current(session_id) or seq < self._next_seq:
+            return
+        self._results[seq] = (en, ko)
+        self._drain_results()
 
-            try:
-                self.signals.status_changed.emit("🎙️ 음성 감지됨 · 번역 중...")
-                with self._context_lock:
-                    ctx_snapshot = list(self._recent_context)
-                en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, ctx_snapshot)
-                self.signals.usage_updated.emit()
-                if en and ko:
-                    with self._context_lock:
-                        # 이미 더 최신 문장이 출력된 뒤 늦게 도착한 옛 응답은 버림
-                        if seq <= self._last_emitted_seq:
-                            continue
-                        self._last_emitted_seq = seq
-                        self._recent_context.append(en)
-                        if len(self._recent_context) > 4:
-                            self._recent_context = self._recent_context[-4:]
-                    self.signals.subtitle_ready.emit(en, ko)
-                self.signals.status_changed.emit("🎧 시스템 오디오 듣는 중...")
-            except CreditExhaustedError as exc:
-                self.signals.credit_exhausted.emit(str(exc))
-                break
-            except Exception as exc:
-                self.signals.status_changed.emit(f"번역 일시 오류: {exc}")
+    def _drain_results(self) -> None:
+        progressed = False
+        while self._next_seq in self._results:
+            en, ko = self._results.pop(self._next_seq)
+            self._next_seq += 1
+            progressed = True
+            if en and ko:
+                self._show_subtitle(en, ko)
+        if progressed or not self._results:
+            self._waiting_since = time.time()
+            return
+        # 앞 조각의 답이 너무 늦으면 건너뛰고 뒤 자막부터 보여 줌
+        if time.time() - self._waiting_since > STALL_SKIP_SEC:
+            self._next_seq = min(self._results)
+            self._drain_results()
 
-    def _on_subtitle_ready(self, en: str, ko: str) -> None:
+    def _show_subtitle(self, en: str, ko: str) -> None:
+        self._recent_context.append(en)
+        self._recent_context = self._recent_context[-4:]
         self.overlay.add_subtitle(en, ko)
         now = datetime.datetime.now().strftime("%H:%M:%S")
         self.log_view.append(f"<b>[{now}]</b> <span style='color:#2563eb;'>{html.escape(ko)}</span><br>"
                              f"<span style='color:#64748b; font-size:11px;'>{html.escape(en)}</span><br>")
         self._transcript_lines.append(f"[{now}]\nEN: {en}\nKO: {ko}\n")
 
-    def _on_status_changed(self, msg: str) -> None:
-        self.status_label.setText(msg)
+    def _on_status_changed(self, session_id: int, msg: str) -> None:
+        if session_id == -1:  # 업데이트 진행 상황
+            self.status_label.setText(msg)
+            return
+        if self._is_current(session_id):
+            self.status_label.setText(msg)
+            if msg.startswith(("⚠️", "⏳", "🔄")):
+                self.overlay.set_status(msg)
+            else:
+                self.overlay.set_status("")
 
-    def _on_credit_exhausted(self, msg: str) -> None:
-        self.stop_capture()
-        self.status_label.setText("💳 Gemini 크레딧이 모두 소진되었습니다. 충전 후 다시 시작해 주세요.")
+    def _on_credit_exhausted(self, session_id: int, msg: str) -> None:
+        if not self._is_current(session_id):
+            return
+        self.stop_capture("💳 Gemini 크레딧이 모두 소진되었습니다. 충전 후 다시 시작해 주세요.")
+        self.showNormal()
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("크레딧 소진 알림")
@@ -637,9 +749,14 @@ class MainWindow(QMainWindow):
         if box.clickedButton() == charge_btn:
             webbrowser.open(BILLING_URL)
 
-    def _on_error(self, err: str) -> None:
-        self.stop_capture()
-        QMessageBox.critical(self, "오디오 캡처 오류", err)
+    def _on_error(self, session_id: int, err: str) -> None:
+        if not self._is_current(session_id):
+            return
+        self.stop_capture("오류로 중지됨 · 내용을 확인한 뒤 다시 시작해 주세요.")
+        self.overlay.set_placeholder("자막이 멈췄습니다. 메인 창의 안내를 확인해 주세요.")
+        self.showNormal()
+        self.raise_()
+        QMessageBox.critical(self, "자막 오류", err)
 
     def save_transcript_file(self) -> None:
         if not self._transcript_lines:
@@ -665,20 +782,29 @@ class MainWindow(QMainWindow):
                     "먼저 [⚙️ 설정]에서 GitHub 저장소(예: 아이디/wise-translator)를 입력해 주세요.",
                 )
             return
+        if self._update_in_progress:
+            return
 
         if manual:
             self.status_label.setText("최신 버전을 확인하는 중...")
 
         def _worker():
+            err = ""
+            info = None
             try:
                 info = check_for_updates(repo, APP_VERSION, token=token)
-            except Exception:
-                info = None
-            self.signals.update_found.emit(info, manual)
+            except Exception as exc:
+                err = str(exc)
+            self.signals.update_found.emit(info, manual, err)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_update_result(self, info: UpdateInfo | None, manual: bool) -> None:
+    def _on_update_result(self, info: UpdateInfo | None, manual: bool, err: str) -> None:
+        if err:
+            if manual:
+                self.status_label.setText("업데이트 확인 실패")
+                QMessageBox.warning(self, "업데이트 확인 실패", f"새 버전을 확인하지 못했습니다.\n\n{err}")
+            return
         if info is None:
             if manual:
                 QMessageBox.information(self, "최신 버전", f"현재 최신 버전(v{APP_VERSION})을 사용 중입니다.")
@@ -696,23 +822,91 @@ class MainWindow(QMainWindow):
             return
 
         if can_self_replace_windows_exe() and (info.asset_api_url or info.asset_download_url):
-            self.status_label.setText("새 버전을 다운로드하여 적용 중입니다...")
-            try:
+            if self.is_running:
                 self.stop_capture()
-                download_and_replace_windows_exe(info, token=self.cfg.get("github_token", ""))
-                QApplication.quit()
-            except Exception as exc:
-                QMessageBox.warning(self, "업데이트 실패", f"자동 업데이트 중 오류:\n{exc}")
+            self._update_in_progress = True
+            self.update_btn.setEnabled(False)
+            self.start_btn.setEnabled(False)
+            self.status_label.setText("⬇️ 새 버전을 내려받는 중입니다... (1~2분 걸릴 수 있어요. 창을 닫지 마세요)")
+            token = self.cfg.get("github_token", "")
+
+            def _download():
+                try:
+                    download_and_replace_windows_exe(
+                        info,
+                        token=token,
+                        on_progress=lambda pct: self.signals.status_changed.emit(
+                            -1, f"⬇️ 새 버전을 내려받는 중... {pct}%"
+                        ),
+                    )
+                    self.signals.update_done.emit("")
+                except Exception as exc:
+                    self.signals.update_done.emit(str(exc) or exc.__class__.__name__)
+
+            threading.Thread(target=_download, daemon=True).start()
         else:
+            if platform.system() == "Windows":
+                QMessageBox.information(
+                    self,
+                    "업데이트 안내",
+                    "지금은 파이썬(.bat)으로 실행 중이라 자동 교체를 할 수 없습니다.\n"
+                    "열리는 페이지에서 'WiseTranslator-Windows.exe'를 내려받아 쓰시면\n"
+                    "다음부터는 버튼 한 번으로 자동 업데이트됩니다.",
+                )
             webbrowser.open(info.html_url)
 
+    def _on_update_done(self, err: str) -> None:
+        self._update_in_progress = False
+        self.update_btn.setEnabled(True)
+        self.start_btn.setEnabled(True)
+        if err:
+            self.status_label.setText("업데이트 실패")
+            QMessageBox.warning(
+                self,
+                "업데이트 실패",
+                f"자동 업데이트 중 오류가 났습니다:\n{err}\n\n"
+                "열리는 페이지에서 새 버전 exe를 직접 내려받아 기존 파일과 바꿔 주세요.",
+            )
+            webbrowser.open("https://github.com/" + (self.cfg.get("github_repo") or "") + "/releases/latest")
+            return
+        self.status_label.setText("✅ 새 버전으로 교체합니다. 잠시 후 자동으로 다시 열립니다.")
+        QTimer.singleShot(600, QApplication.quit)
+
     def closeEvent(self, event) -> None:
-        self.stop_capture()
+        if self.is_running:
+            self.stop_capture()
         self.overlay.close()
         super().closeEvent(event)
 
 
+def _install_crash_logger() -> None:
+    """창 없이(pythonw/exe) 실행되다 조용히 꺼지는 경우를 대비해 오류를 파일로 남기고 알려 줌."""
+    log_path = USER_DATA_DIR / "crash.log"
+
+    def _hook(exc_type, exc, tb, show=True):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(f"\n===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} v{APP_VERSION} =====\n{text}")
+        except Exception:
+            pass
+        if show and QApplication.instance() is not None:
+            try:
+                QMessageBox.critical(
+                    None,
+                    "예상치 못한 오류",
+                    f"{exc_type.__name__}: {exc}\n\n자세한 내용은 아래 파일에 저장되었습니다:\n{log_path}",
+                )
+            except Exception:
+                pass
+
+    sys.excepthook = _hook
+    # 작업 스레드에서는 창을 띄울 수 없으므로 기록만 남김
+    threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value, args.exc_traceback, show=False)
+
+
 def main() -> None:
+    _install_crash_logger()
     app = QApplication(sys.argv)
     app.setOrganizationName("passtheforest")
     app.setOrganizationDomain("passtheforest.com")
