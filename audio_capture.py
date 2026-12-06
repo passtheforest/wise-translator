@@ -126,9 +126,9 @@ class VADChunker:
     def __init__(
         self,
         on_chunk: Callable[[bytes], None],
-        silence_frames_to_flush: int = 4,   # 0.4초 쉬면 문장 끝으로 봄
+        silence_frames_to_flush: int = 5,   # 0.5초 쉬면 문장 끝으로 봄 (드라마 대사 속 짧은 숨은 넘김)
         min_speech_frames: int = 3,         # 0.3초 미만 소리는 버림 (딸깍 소리 등)
-        max_chunk_frames: int = 45,         # 최대 4.5초 단위
+        max_chunk_frames: int = 55,         # 최대 5.5초 단위 (너무 짧으면 문장 중간이 잘림, 4.5초는 잘림 많았음)
         preroll_frames: int = 2,
     ):
         self.on_chunk = on_chunk
@@ -192,7 +192,7 @@ class VADChunker:
             self._split_at_quietest()
 
     def _split_at_quietest(self) -> None:
-        window = 12
+        window = 20  # 마지막 2초 중 가장 조용한 곳(숨 쉬는 곳)에서 자름
         start = max(1, len(self._frames) - window)
         cut = min(range(start, len(self._frames)), key=lambda i: self._levels[i])
         head, tail = self._frames[:cut + 1], self._frames[cut + 1:]

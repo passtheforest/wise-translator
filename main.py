@@ -1,7 +1,10 @@
+import ctypes
 import datetime
 import html
+import json
 import platform
 import queue
+import re
 import sys
 import threading
 import time
@@ -27,6 +30,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizeGrip,
+    QSizePolicy,
     QMenu,
     QSystemTrayIcon,
     QSlider,
@@ -74,6 +78,7 @@ from updater import (
 
 class WorkerSignals(QObject):
     result_ready = Signal(int, int, str, str)   # session_id, seq, en, ko  (빈 문자열 = 이 조각은 자막 없음)
+    partial_ready = Signal(int, int, str, str)  # session_id, seq, en, ko  (번역이 오는 도중의 글자)
     status_changed = Signal(int, str)           # session_id, msg
     error_occurred = Signal(int, str)           # session_id, msg
     credit_exhausted = Signal(int, str)
@@ -82,6 +87,7 @@ class WorkerSignals(QObject):
     update_done = Signal(str)                   # 오류 메시지 ("" = 성공)
 
 
+SENTENCE_ENDS = (".", "?", "!", "。", "？", "！", "…", '"', "”", "’", "'", ")", "」", "』", "~")
 API_KEY_ERROR = "__API_KEY__"
 MODEL_ERROR = "__MODEL__"
 MAC_SCREEN_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -194,7 +200,10 @@ class TranslationSession:
                 if self.stop_event.is_set():
                     break
                 self.signals.status_changed.emit(self.id, "🎙️ 음성 감지됨 · 번역 중...")
-                en, ko = transcribe_and_translate_audio(wav_bytes, self.cfg, self.get_context())
+                en, ko = transcribe_and_translate_audio(
+                    wav_bytes, self.cfg, self.get_context(),
+                    on_partial=lambda p_en, p_ko, _seq=seq: self.signals.partial_ready.emit(self.id, _seq, p_en, p_ko),
+                )
                 self.signals.usage_updated.emit()
                 with self._backoff_lock:
                     self._backoff_step = 0
@@ -229,6 +238,46 @@ class TranslationSession:
                 self.signals.result_ready.emit(self.id, seq, en or "", ko or "")
 
 
+OVERLAY_POS_PATH = USER_DATA_DIR / "overlay_position.json"
+
+
+def bring_app_to_front() -> None:
+    """메뉴 막대 앱(Dock 아이콘 없음)은 켜져도 다른 창 뒤에 숨어 있으므로 맥에 직접 '앞으로'를 부탁함."""
+    if sys.platform != "darwin":
+        return
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        send = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        send_bool = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(("objc_msgSend", objc))
+        app = send(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        if app:
+            # macOS 14 이상은 activate, 그 전은 activateIgnoringOtherApps:
+            responds = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+            sel_new = objc.sel_registerName(b"activate")
+            if responds(app, objc.sel_registerName(b"respondsToSelector:"), sel_new):
+                send(app, sel_new)
+            send_bool(app, objc.sel_registerName(b"activateIgnoringOtherApps:"), True)
+    except Exception as exc:
+        log_event(f"bring_to_front: {exc!r}")
+
+
+_SENTENCE_SPLIT = re.compile(r"(?<=[.?!。？！…])\s+")
+
+
+def split_sentences(text: str) -> List[str]:
+    return [t for t in _SENTENCE_SPLIT.split(text.strip()) if t]
+
+
+def lines_html(text: str) -> str:
+    """대사가 여러 문장이면 문장마다 줄을 바꿔 읽기 쉽게."""
+    return "<br>".join(html.escape(t) for t in split_sentences(text)) or html.escape(text)
+
+
 class SubtitleOverlay(QWidget):
     """
     Zoom, 브라우저, 어떤 프로그램 위에도 항상 떠 있는 반투명 자막 오버레이 창.
@@ -240,6 +289,7 @@ class SubtitleOverlay(QWidget):
         self.cfg = cfg
         self._drag_pos: QPoint | None = None
         self._history: List[Tuple[str, str]] = []
+        self._live: Tuple[str, str] | None = None
 
         self.setWindowFlags(
             Qt.WindowType.WindowStaysOnTopHint
@@ -247,10 +297,19 @@ class SubtitleOverlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 맥에서 '도구 창'은 다른 앱을 누르면 사라지는 게 기본 → 늘 보이게 함
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+        self.setMinimumSize(260, 100)
 
         self._setup_ui()
         self.apply_style(cfg)
         self._place_default_position()
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(700)
+        self._save_timer.timeout.connect(self._save_position)
+        self._restoring = False
+        self._restore_position()
 
     def _setup_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -282,6 +341,9 @@ class SubtitleOverlay(QWidget):
         self.text_label.setWordWrap(True)
         self.text_label.setTextFormat(Qt.TextFormat.RichText)
         self.text_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        # 글자가 길어도 창을 밀어 키우지 않게 (넘치면 _render가 줄여서 그림)
+        self.text_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
+        self.text_label.setMinimumHeight(1)
         inner.addWidget(self.text_label, 1)
 
         bottom_row = QHBoxLayout()
@@ -298,12 +360,46 @@ class SubtitleOverlay(QWidget):
         if screen:
             geo = screen.availableGeometry()
             w = min(680, int(geo.width() * 0.52))
-            h = 112
+            h = 140
             x = geo.x() + (geo.width() - w) // 2
-            y = geo.y() + geo.height() - h - 28
+            # 화면 아래 끝(Dock 근처)이 아니라 아래쪽 1/4 지점쯤에 둠
+            y = geo.y() + int(geo.height() * 0.75) - h
             self.setGeometry(x, y, w, h)
         else:
             self.resize(640, 112)
+
+    def _restore_position(self) -> None:
+        """지난번에 옮겨 둔 자리·크기로 (그 자리가 지금 화면 안에 있을 때만)."""
+        try:
+            x, y, w, h = json.loads(OVERLAY_POS_PATH.read_text(encoding="utf-8"))["geometry"]
+        except Exception:
+            return
+        for screen in QApplication.screens():
+            if screen.availableGeometry().contains(QPoint(x + w // 2, y + 20)):
+                self._restoring = True
+                self.setGeometry(x, y, max(240, w), max(60, h))
+                self._restoring = False
+                return
+
+    def _save_position(self) -> None:
+        g = self.geometry()
+        try:
+            OVERLAY_POS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            OVERLAY_POS_PATH.write_text(json.dumps({"geometry": [g.x(), g.y(), g.width(), g.height()]}), encoding="utf-8")
+        except Exception as exc:
+            log_event(f"overlay_pos: {exc!r}")
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if not self._restoring and self.isVisible():
+            self._save_timer.start()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "_history", None) is not None and (self._history or self._live):
+            QTimer.singleShot(0, self._render)  # 크기가 바뀌면 다시 맞춰 그림
+        if not getattr(self, "_restoring", True) and self.isVisible():
+            self._save_timer.start()
 
     def apply_style(self, cfg: dict) -> None:
         self.cfg = cfg
@@ -318,8 +414,21 @@ class SubtitleOverlay(QWidget):
         )
         self._render()
 
-    def add_subtitle(self, en: str, ko: str) -> None:
-        self._history.append((en, ko))
+    def set_live(self, en: str, ko: str) -> None:
+        """번역이 오는 도중의 글자를 맨 아래 줄에 미리 보여 줌 (완성되면 add_subtitle이 대신함)."""
+        self._live = (en, ko) if ko else None
+        if not self._live and not self._history:
+            self.text_label.setText("")
+            return
+        self._render()
+
+    def add_subtitle(self, en: str, ko: str, join_previous: bool = False) -> None:
+        self._live = None
+        if join_previous and self._history:
+            prev_en, prev_ko = self._history[-1]
+            self._history[-1] = (f"{prev_en} {en}".strip(), f"{prev_ko} {ko}".strip())
+        else:
+            self._history.append((en, ko))
         if len(self._history) > 2:
             self._history = self._history[-2:]
         self._render()
@@ -335,6 +444,7 @@ class SubtitleOverlay(QWidget):
 
     def set_placeholder(self, msg: str) -> None:
         self._history.clear()
+        self._live = None
         font_size = int(self.cfg.get("font_size", 22))
         self.text_label.setText(
             f"<div style='color:#cbd5e1; font-size:{max(15, font_size - 3)}px;'>"
@@ -342,20 +452,39 @@ class SubtitleOverlay(QWidget):
         )
 
     def _render(self) -> None:
-        if not self._history:
+        rows = list(self._history)
+        live = getattr(self, "_live", None)
+        if live:
+            rows = (rows + [(live[0], live[1] + " …")])[-2:]
+        if not rows:
             return
+        show_en = bool(self.cfg.get("show_english", True))
+        # 창 안에 다 들어갈 때까지 줄여 봄: 두 문장 → 최신 문장만 → 원문 숨김 → 최신 문장의 앞부분 생략
+        latest = rows[-1]
+        tries = [(rows, show_en), ([latest], show_en), ([latest], False)]
+        for cand_rows, cand_en in tries:
+            if self._set_html(cand_rows, cand_en):
+                return
+        sentences = split_sentences(latest[1])
+        for start in range(1, len(sentences)):  # 앞 문장부터 하나씩 빼 봄
+            if self._set_html([("", "…" + " ".join(sentences[start:]))], False):
+                return
+        # 창이 너무 작으면 마지막 문장만이라도 통째로 (단어 몇 개만 남기면 뜻을 알 수 없음)
+        if sentences:
+            self._set_html([("", ("…" if len(sentences) > 1 else "") + sentences[-1])], False)
+
+    def _set_html(self, rows, show_en: bool) -> bool:
+        """자막을 그리고, 창 안에 다 들어가면 True."""
         font_size = int(self.cfg.get("font_size", 22))
         en_size = max(13, int(font_size * 0.68))
-        show_en = bool(self.cfg.get("show_english", True))
-
         blocks = []
-        for idx, (en, ko) in enumerate(self._history):
-            is_latest = idx == len(self._history) - 1
+        for idx, (en, ko) in enumerate(rows):
+            is_latest = idx == len(rows) - 1
             ko_color = "#ffffff" if is_latest else "#94a3b8"
             en_color = "#93c5fd" if is_latest else "#64748b"
             ko_html = (
                 f"<div style='color:{ko_color}; font-size:{font_size}px; "
-                f"font-weight:700; line-height:1.35;'>{html.escape(ko)}</div>"
+                f"font-weight:700; line-height:1.35;'>{lines_html(ko)}</div>"
             )
             if show_en and en and en.strip() != ko.strip():
                 en_html = (
@@ -365,8 +494,11 @@ class SubtitleOverlay(QWidget):
                 blocks.append(en_html + ko_html)
             else:
                 blocks.append(ko_html)
-
         self.text_label.setText("<div style='margin-bottom:8px;'>" + "</div><div style='margin-top:8px;'>".join(blocks) + "</div>")
+        avail = self.text_label.height()
+        if avail <= 10:  # 아직 화면에 배치 전
+            return True
+        return self.text_label.heightForWidth(self.text_label.width()) <= avail
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -595,6 +727,7 @@ class MainWindow(QMainWindow):
 
         self.signals = WorkerSignals()
         self.signals.result_ready.connect(self._on_result_ready)
+        self.signals.partial_ready.connect(self._on_partial_ready)
         self.signals.status_changed.connect(self._on_status_changed)
         self.signals.error_occurred.connect(self._on_error)
         self.signals.credit_exhausted.connect(self._on_credit_exhausted)
@@ -610,6 +743,8 @@ class MainWindow(QMainWindow):
         self._results: dict[int, Tuple[str, str]] = {}
         self._waiting_since = time.time()
         self._recent_context: List[str] = []
+        self._last_sub_en = ""
+        self._last_sub_time = 0.0
         self._transcript_lines: List[str] = []
         self._update_in_progress = False
 
@@ -724,6 +859,7 @@ class MainWindow(QMainWindow):
         self._results = {}
         self._waiting_since = time.time()
         self._recent_context = []
+        self._last_sub_en = ""
         self.session = TranslationSession(
             self._session_counter, self.cfg, self.signals, lambda: list(self._recent_context[-2:])
         )
@@ -739,6 +875,7 @@ class MainWindow(QMainWindow):
         self.overlay.set_placeholder("오디오 연결 중... 회의 소리가 들리면 자막이 표시됩니다.")
         self.overlay.show()
         self.overlay.raise_()
+        bring_app_to_front()
         self.overlay.stop_btn.show()
         self._sync_tray()
         # 자막이 시작되면 메인 창은 감추고 메뉴 막대(트레이)에서 다룸 — 내려가는 애니메이션 없음
@@ -776,6 +913,12 @@ class MainWindow(QMainWindow):
         self._results[seq] = (en, ko)
         self._drain_results()
 
+    def _on_partial_ready(self, session_id: int, seq: int, en: str, ko: str) -> None:
+        # 순서를 지키려고, 지금 차례인 문장의 중간 글자만 보여 줌
+        if not self._is_current(session_id) or seq != self._next_seq or seq in self._results:
+            return
+        self.overlay.set_live(en, ko)
+
     def _drain_results(self) -> None:
         progressed = False
         while self._next_seq in self._results:
@@ -784,6 +927,8 @@ class MainWindow(QMainWindow):
             progressed = True
             if en and ko:
                 self._show_subtitle(en, ko)
+            else:
+                self.overlay.set_live("", "")  # 이 조각은 자막 없음 → 미리 보이던 글자 지움
         if progressed or not self._results:
             self._waiting_since = time.time()
             return
@@ -793,9 +938,19 @@ class MainWindow(QMainWindow):
             self._drain_results()
 
     def _show_subtitle(self, en: str, ko: str) -> None:
+        # 앞 자막이 문장 끝(. ? ! 등) 없이 잘렸고 곧바로 이어지면, 한 문장으로 이어 붙여 보여 줌
+        now_t = time.time()
+        join = (
+            bool(self._last_sub_en)
+            and not self._last_sub_en.rstrip().endswith(SENTENCE_ENDS)
+            and now_t - self._last_sub_time < 8.0
+            and len(self._last_sub_en) + len(en) < 140  # 이어 붙여도 너무 길어지지 않을 때만
+        )
+        self._last_sub_en = f"{self._last_sub_en} {en}" if join else en
+        self._last_sub_time = now_t
         self._recent_context.append(en)
         self._recent_context = self._recent_context[-4:]
-        self.overlay.add_subtitle(en, ko)
+        self.overlay.add_subtitle(en, ko, join_previous=join)
         now = datetime.datetime.now().strftime("%H:%M:%S")
         self.log_view.append(f"<b>[{now}]</b> <span style='color:#2563eb;'>{html.escape(ko)}</span><br>"
                              f"<span style='color:#64748b; font-size:11px;'>{html.escape(en)}</span><br>")
@@ -1088,6 +1243,7 @@ class MainWindow(QMainWindow):
     def show_main_window(self) -> None:
         self.showNormal()
         self.raise_()
+        bring_app_to_front()
         self.activateWindow()
 
     def quit_app(self) -> None:
@@ -1141,7 +1297,15 @@ def main() -> None:
     app.setApplicationDisplayName("슬기로운 소리번역기")
     app.setQuitOnLastWindowClosed(False)  # 창을 닫아도 메뉴 막대에 남아 있도록
     win = MainWindow()
-    win.show()
+    has_key = bool((win.cfg.get("gemini_api_key") or "").strip())
+    if sys.platform == "darwin" and win.tray is not None and has_key:
+        # 맥: 창 없이 메뉴 막대 ☆에만 올라감 (처음 쓰는 사람은 키를 넣어야 하니 창을 보여 줌)
+        QTimer.singleShot(600, lambda: win.tray.showMessage(
+            "슬기로운 소리번역기", "위쪽 메뉴 막대의 ☆ 아이콘에서 자막을 시작하세요.",
+            QSystemTrayIcon.MessageIcon.Information, 4000))
+    else:
+        win.show()
+        QTimer.singleShot(400, win.show_main_window)  # 켜자마자 다른 창 뒤에 숨지 않게 맨 앞으로
     sys.exit(app.exec())
 
 

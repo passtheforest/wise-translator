@@ -3,7 +3,7 @@ import json
 import re
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 import requests
 from config import record_usage
 
@@ -66,6 +66,141 @@ def _post_hedged(endpoint: str, payload: dict) -> requests.Response:
             except Exception as exc:  # 한쪽이 실패해도 다른 쪽을 기다림
                 last_exc = exc
     raise last_exc or TimeoutError("Gemini 응답 시간 초과")
+
+
+class _StreamError:
+    """스트리밍 요청이 오류 응답(4xx·5xx)을 받았을 때 상태 코드와 본문만 담아 둠."""
+
+    def __init__(self, status_code: int, text: str):
+        self.status_code = status_code
+        self.text = text
+        self.ok = False
+
+
+class _StreamRace:
+    """같은 요청을 두 번 보냈을 때 먼저 글자를 보내기 시작한 쪽만 살림."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.winner = None
+        self.started = threading.Event()
+
+    def claim(self, token) -> bool:
+        with self.lock:
+            if self.winner is None:
+                self.winner = token
+                self.started.set()
+            return self.winner is token
+
+
+def _stream_once(endpoint: str, payload: dict, race: _StreamRace, on_text):
+    """SSE로 답을 받으며 지금까지 모인 글자를 on_text(누적글자)로 알림.
+    반환: ("ok", 전체글자, usageMetadata) / ("lost",) / ("error", _StreamError)"""
+    token = object()
+    resp = _get_http_session().post(endpoint, json=payload, timeout=(5, REQUEST_TIMEOUT), stream=True)
+    try:
+        if not resp.ok:
+            return ("error", _StreamError(resp.status_code, resp.text))
+        resp.encoding = "utf-8"
+        text = ""
+        usage = {}
+        claimed = False
+        for line in resp.iter_lines(decode_unicode=True):
+            if not line or not line.startswith("data:"):
+                continue
+            if not claimed:
+                if not race.claim(token):
+                    return ("lost",)
+                claimed = True
+            try:
+                obj = json.loads(line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+            if obj.get("usageMetadata"):
+                usage = obj["usageMetadata"]
+            for cand in obj.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    if part.get("thought"):
+                        continue
+                    piece = part.get("text") or ""
+                    if piece:
+                        text += piece
+                        if on_text is not None:
+                            try:
+                                on_text(text)
+                            except Exception:
+                                pass
+        if not claimed and not race.claim(token):
+            return ("lost",)
+        return ("ok", text, usage)
+    finally:
+        resp.close()
+
+
+def _stream_hedged(endpoint: str, payload: dict, on_text):
+    """HEDGE_AFTER초 안에 첫 글자가 안 오면 같은 요청을 하나 더 보내고, 먼저 말하기 시작한 쪽을 씀."""
+    race = _StreamRace()
+    futures = [_hedge_pool.submit(_stream_once, endpoint, payload, race, on_text)]
+    race.started.wait(HEDGE_AFTER)
+    if not race.started.is_set() and not futures[0].done():
+        futures.append(_hedge_pool.submit(_stream_once, endpoint, payload, race, on_text))
+    last_error = None
+    last_exc: Exception | None = None
+    pending = list(futures)
+    while pending:
+        done, _ = wait(pending, timeout=REQUEST_TIMEOUT * 2 + 2, return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for f in done:
+            pending.remove(f)
+            try:
+                result = f.result()
+            except Exception as exc:  # 한쪽이 끊겨도 다른 쪽을 기다림
+                last_exc = exc
+                continue
+            if result[0] == "ok":
+                return result
+            if result[0] == "error":
+                last_error = result[1]
+    if last_error is not None:
+        return ("error", last_error)
+    raise last_exc or TimeoutError("Gemini 응답 시간 초과")
+
+
+_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def partial_json_string(raw: str, key: str) -> str:
+    """아직 다 오지 않은 JSON 글자에서 "key": "..." 값의 지금까지 온 부분만 꺼냄."""
+    m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"', raw)
+    if not m:
+        return ""
+    out = []
+    i = m.end()
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if c == '"':
+            break
+        if c == "\\":
+            if i + 1 >= n:
+                break
+            e = raw[i + 1]
+            if e == "u":
+                if i + 6 > n:
+                    break
+                try:
+                    out.append(chr(int(raw[i + 2:i + 6], 16)))
+                except ValueError:
+                    pass
+                i += 6
+                continue
+            out.append(_ESCAPES.get(e, e))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _is_credit_exhausted(status_code: int, body_text: str) -> bool:
@@ -270,10 +405,12 @@ def transcribe_and_translate_audio(
     wav_bytes: bytes,
     cfg: dict,
     recent_context: List[str],
+    on_partial: Optional[Callable[[str, str], None]] = None,
 ) -> Tuple[str, str]:
     """
-    WAV 오디오 바이트를 받아 (원문_영어, 번역_한국어) 튜플을 반환.
+    WAV 오디오 바이트를 받아 (원문, 한국어) 튜플을 반환.
     음성이 없거나 잡음만 있는 경우 ("", "") 반환.
+    on_partial을 주면 답이 오는 도중에 (원문 일부, 한국어 일부)를 여러 번 알려 줌.
     """
     gemini_key = (cfg.get("gemini_api_key") or "").strip()
     if not gemini_key:
@@ -312,24 +449,31 @@ def transcribe_and_translate_audio(
         en_rule = "Transcribe ALL spoken words accurately in the original language into 'en'.\n"
         ko_rule = "Translate it into natural, clear, conversational Korean suitable for live subtitles into 'ko'.\n"
 
+    # 비명·효과음·잡음에도 그럴듯한 문장을 지어내는 일이 있어, 먼저 '알아들을 말이 있나'를 답하게 함 (시험에서 효과 확인)
+    no_guess = (
+        "First decide whether this clip contains clearly intelligible human words. Screams, gasps, grunts, laughter, "
+        "breathing, sound effects, music, and unclear murmurs are NOT speech. Put the answer in 'speech' (true/false); "
+        "if false, every other field must be empty. Write ONLY words you can clearly hear in THIS clip. "
+        "Never guess, complete, or invent sentences, and never use the context below to fill in words.\n"
+    )
     if need_ko_from_gemini:
         instruction = (
             "Listen carefully to the audio clip. " + lang_line +
-            "There may be background music or video sound effects; focus on the human speech.\n"
+            "There may be background music or video sound effects; focus on the human speech.\n" + no_guess +
             "1) " + en_rule +
             "2) " + ko_rule +
             "Only if there is NO human speech at all (pure silence or only music/noise), "
             "return {\"en\": \"\", \"ko\": \"\"}.\n"
             f"{glossary_block}\n{context_block}\n"
-            "Respond ONLY with a JSON object: {\"en\": \"...\", \"ko\": \"...\"}."
+            "Respond ONLY with a JSON object: {\"speech\": true|false, \"en\": \"...\", \"ko\": \"...\"}."
         )
     else:
         instruction = (
             "Listen carefully to the audio clip. " + lang_line +
-            "Focus on human speech even if background music is present.\n" + en_rule +
+            "Focus on human speech even if background music is present.\n" + no_guess + en_rule +
             "Only if there is NO human speech at all, return {\"en\": \"\"}.\n"
             f"{context_block}\n"
-            "Respond ONLY with a JSON object: {\"en\": \"...\"}."
+            "Respond ONLY with a JSON object: {\"speech\": true|false, \"en\": \"...\"}."
         )
 
     model = (cfg.get("gemini_model") or "gemini-3.5-flash-lite").strip()
@@ -338,13 +482,13 @@ def transcribe_and_translate_audio(
 
     endpoint = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{requests.utils.quote(model)}:generateContent?key={requests.utils.quote(gemini_key)}"
+        f"{requests.utils.quote(model)}:streamGenerateContent?alt=sse&key={requests.utils.quote(gemini_key)}"
     )
 
     audio_b64 = base64.b64encode(wav_bytes).decode("ascii")
     gen_config = {
         "responseMimeType": "application/json",
-        "temperature": 0.1,
+        "temperature": 0.0,
     }
     # flash-lite는 thinking 자체가 없고, 일반 Flash(3.5~3.8)는 thinkingBudget=0으로 속도 2~5배 향상
     if "flash" in model.lower() and "flash-lite" not in model.lower():
@@ -370,13 +514,26 @@ def transcribe_and_translate_audio(
     if model in _NO_THINKING_CONFIG:
         gen_config.pop("thinkingConfig", None)
 
-    resp = _post_hedged(endpoint, payload)
+    # 답이 오는 대로 한국어 부분을 꺼내 자막 창에 먼저 보여 줌 (끝까지 기다리는 것보다 약 1초 빠름)
+    text_cb = None
+    if on_partial is not None and need_ko_from_gemini:
+        last_shown = [""]
+
+        def text_cb(raw: str) -> None:
+            ko_part = partial_json_string(raw, "ko").strip()
+            if ko_part and ko_part != last_shown[0]:
+                last_shown[0] = ko_part
+                on_partial(partial_json_string(raw, "en").strip(),
+                           apply_glossary_post_process(ko_part, entries))
+
+    result = _stream_hedged(endpoint, payload, text_cb)
     # 일부 모델에서 thinkingConfig를 지원하지 않아 400이 나면 제거 후 1회 재시도 (이후로는 처음부터 빼고 보냄)
-    if resp.status_code == 400 and "thinkingConfig" in gen_config:
+    if result[0] == "error" and result[1].status_code == 400 and "thinkingConfig" in gen_config:
         _NO_THINKING_CONFIG.add(model)
         gen_config.pop("thinkingConfig", None)
-        resp = _post_hedged(endpoint, payload)
-    if not resp.ok:
+        result = _stream_hedged(endpoint, payload, text_cb)
+    if result[0] == "error":
+        resp = result[1]
         if _is_credit_exhausted(resp.status_code, resp.text):
             raise CreditExhaustedError(
                 f"Gemini 선불 크레딧이 모두 소진되었거나 결제 확인이 필요합니다 ({resp.status_code})."
@@ -392,10 +549,9 @@ def transcribe_and_translate_audio(
             raise RuntimeError(f"Gemini 요청 오류 (400): {body[:300]}")
         if resp.status_code in (429, 500, 502, 503, 504):
             raise RateLimitError(f"Gemini 서버가 바쁩니다 ({resp.status_code}). 잠시 쉬었다가 이어갑니다.")
-        raise RuntimeError(f"Gemini API 오류 ({resp.status_code}): {resp.text[:200]}")
+        raise RuntimeError(f"Gemini API 오류 ({resp.status_code}): {body[:200]}")
 
-    data = resp.json()
-    usage_meta = data.get("usageMetadata") or {}
+    _, raw_text, usage_meta = result
     p_tok = int(usage_meta.get("promptTokenCount") or 0)
     c_tok = int(usage_meta.get("candidatesTokenCount") or 0) + int(usage_meta.get("thoughtsTokenCount") or 0)
     if p_tok > 0 or c_tok > 0:
@@ -403,11 +559,7 @@ def transcribe_and_translate_audio(
             record_usage(model, p_tok, c_tok)
         except Exception:
             pass
-    candidates = data.get("candidates") or []
-    if not candidates:
-        return "", ""
-    parts = candidates[0].get("content", {}).get("parts") or []
-    raw_text = "".join(p.get("text", "") for p in parts).strip()
+    raw_text = (raw_text or "").strip()
     if not raw_text:
         return "", ""
 
@@ -424,8 +576,13 @@ def transcribe_and_translate_audio(
     if not isinstance(parsed, dict):
         return "", ""
 
+    if parsed.get("speech") is False or str(parsed.get("speech")).lower() == "false":
+        return "", ""
     en_text = (parsed.get("en") or "").strip()
     if not en_text:
+        return "", ""
+    # 잡음에 "0", "." 같은 엉뚱한 답이 올 때가 있음 → 글자가 없으면 자막 없음으로
+    if not re.search(r"[^\W\d_]", en_text):
         return "", ""
 
     if need_ko_from_gemini:
